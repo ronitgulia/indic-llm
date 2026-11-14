@@ -50,6 +50,27 @@ GLOBAL_ENGINE: Optional[InferenceEngine] = None
 GLOBAL_MODEL_NAME: str = "indic-llm-base"
 
 
+def format_chat_messages(messages: List[Dict[str, str]]) -> str:
+    """Format a multi-turn chat history into standard Indic [INST] format."""
+    system_prompt = None
+    formatted_turns: List[str] = []
+
+    for m in messages:
+        role = m.get("role", "")
+        content = m.get("content", "").strip()
+        if role == "system":
+            system_prompt = content
+        elif role == "user":
+            if not formatted_turns and system_prompt:
+                formatted_turns.append(f"[INST] <<SYS>>\n{system_prompt}\n<</SYS>>\n\n{content} [/INST]")
+            else:
+                formatted_turns.append(f"[INST] {content} [/INST]")
+        elif role == "assistant":
+            formatted_turns.append(f"{content} </s>")
+
+    return " ".join(formatted_turns)
+
+
 class LLMRequestHandler(BaseHTTPRequestHandler):
     """Handles OpenAI-compatible HTTP requests for IndicLLM."""
 
@@ -59,8 +80,22 @@ class LLMRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header(
-            "Access-Control-Allow-Headers", "Content-Type, Authorization"
+            "Access-Control-Allow-Headers", "Content-Type, Authorization, X-Request-ID"
         )
+        self.send_header(
+            "Access-Control-Expose-Headers", "X-Request-ID"
+        )
+
+    def _respond_json(self, status: HTTPStatus, data: Dict[str, Any], req_id: Optional[str] = None) -> None:
+        raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        if req_id:
+            self.send_header("X-Request-ID", req_id)
+        self._send_cors_headers()
+        self.end_headers()
+        self.wfile.write(raw)
 
     def do_OPTIONS(self) -> None:
         self.send_response(HTTPStatus.NO_CONTENT)
@@ -172,7 +207,7 @@ class LLMRequestHandler(BaseHTTPRequestHandler):
                     }
                 ],
             }
-            self._respond_json(HTTPStatus.OK, resp)
+            self._respond_json(HTTPStatus.OK, resp, req_id=req_id)
 
     def _stream_chat_response(
         self, req_id: str, created: int, prompt: str, config: GenerationConfig
@@ -181,39 +216,51 @@ class LLMRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Connection", "keep-alive")
+        self.send_header("X-Request-ID", req_id)
         self._send_cors_headers()
         self.end_headers()
 
         assert GLOBAL_ENGINE is not None
-        for chunk_text, _ in GLOBAL_ENGINE.generate_stream(prompt, config):
-            chunk = {
+        last_heartbeat = time.time()
+        try:
+            for chunk_text, _ in GLOBAL_ENGINE.generate_stream(prompt, config):
+                # Send SSE comment heartbeat if > 15s since last write
+                now = time.time()
+                if now - last_heartbeat > 15.0:
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+                    last_heartbeat = now
+
+                chunk = {
+                    "id": req_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": GLOBAL_MODEL_NAME,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"content": chunk_text},
+                            "finish_reason": None,
+                        }
+                    ],
+                }
+                msg = f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+                self.wfile.write(msg.encode("utf-8"))
+                self.wfile.flush()
+
+            # Send final chunk with finish_reason
+            final_chunk = {
                 "id": req_id,
                 "object": "chat.completion.chunk",
                 "created": created,
                 "model": GLOBAL_MODEL_NAME,
-                "choices": [
-                    {
-                        "index": 0,
-                        "delta": {"content": chunk_text},
-                        "finish_reason": None,
-                    }
-                ],
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
             }
-            msg = f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
-            self.wfile.write(msg.encode("utf-8"))
+            self.wfile.write(f"data: {json.dumps(final_chunk)}\n\n".encode("utf-8"))
+            self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
-
-        # Send final chunk with finish_reason
-        final_chunk = {
-            "id": req_id,
-            "object": "chat.completion.chunk",
-            "created": created,
-            "model": GLOBAL_MODEL_NAME,
-            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-        }
-        self.wfile.write(f"data: {json.dumps(final_chunk)}\n\n".encode("utf-8"))
-        self.wfile.write(b"data: [DONE]\n\n")
-        self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            log.warning("Client disconnected during SSE stream for request %s", req_id)
 
     def _handle_text_completions(self, payload: Dict[str, Any]) -> None:
         prompt = payload.get("prompt", "")
