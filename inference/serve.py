@@ -38,6 +38,7 @@ except ImportError:
 
 from chat import format_instruct_prompt, load_model
 from engine import GenerationConfig, InferenceEngine
+from rate_limiter import APIKeyAuthenticator, RateLimitResult, TokenBucketRateLimiter
 
 logging.basicConfig(
     level=logging.INFO,
@@ -48,6 +49,8 @@ log = logging.getLogger("serve")
 
 GLOBAL_ENGINE: Optional[InferenceEngine] = None
 GLOBAL_MODEL_NAME: str = "indic-llm-base"
+GLOBAL_AUTH = APIKeyAuthenticator()
+GLOBAL_RATE_LIMITER = TokenBucketRateLimiter(requests_per_minute=120.0, burst=20.0)
 
 
 def format_chat_messages(messages: List[Dict[str, str]]) -> str:
@@ -80,22 +83,64 @@ class LLMRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header(
-            "Access-Control-Allow-Headers", "Content-Type, Authorization, X-Request-ID"
+            "Access-Control-Allow-Headers", "Content-Type, Authorization, X-Request-ID, X-API-Key"
         )
         self.send_header(
-            "Access-Control-Expose-Headers", "X-Request-ID"
+            "Access-Control-Expose-Headers",
+            "X-Request-ID, RateLimit-Limit, RateLimit-Remaining, RateLimit-Reset, Retry-After",
         )
 
-    def _respond_json(self, status: HTTPStatus, data: Dict[str, Any], req_id: Optional[str] = None) -> None:
+    def _respond_json(
+        self,
+        status: HTTPStatus,
+        data: Dict[str, Any],
+        req_id: Optional[str] = None,
+        rate_limit: Optional[RateLimitResult] = None,
+    ) -> None:
         raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
         if req_id:
             self.send_header("X-Request-ID", req_id)
+        rl = rate_limit or getattr(self, "_last_rate_limit", None)
+        if rl:
+            for k, v in rl.headers().items():
+                self.send_header(k, v)
         self._send_cors_headers()
         self.end_headers()
         self.wfile.write(raw)
+
+    def _check_auth(self) -> bool:
+        if not GLOBAL_AUTH.valid_keys:
+            return True
+        token = GLOBAL_AUTH.extract_bearer_token(dict(self.headers))
+        if not GLOBAL_AUTH.validate_key(token):
+            self._respond_json(
+                HTTPStatus.UNAUTHORIZED,
+                {"error": {"message": "Unauthorized: invalid or missing API key", "type": "authentication_error"}},
+            )
+            return False
+        return True
+
+    def _check_rate_limit(self) -> bool:
+        token = GLOBAL_AUTH.extract_bearer_token(dict(self.headers))
+        client_id = token if token else self.client_address[0]
+        result = GLOBAL_RATE_LIMITER.check(client_id)
+        self._last_rate_limit = result
+        if not result.allowed:
+            self._respond_json(
+                HTTPStatus.TOO_MANY_REQUESTS,
+                {
+                    "error": {
+                        "message": f"Rate limit exceeded. Try again in {result.retry_after} seconds.",
+                        "type": "rate_limit_error",
+                    }
+                },
+                rate_limit=result,
+            )
+            return False
+        return True
 
     def do_OPTIONS(self) -> None:
         self.send_response(HTTPStatus.NO_CONTENT)
@@ -105,7 +150,12 @@ class LLMRequestHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         if self.path == "/health":
             self._respond_json(HTTPStatus.OK, {"status": "healthy", "model": GLOBAL_MODEL_NAME})
-        elif self.path in ("/v1/models", "/models"):
+            return
+
+        if not self._check_auth() or not self._check_rate_limit():
+            return
+
+        if self.path in ("/v1/models", "/models"):
             self._respond_json(
                 HTTPStatus.OK,
                 {
@@ -124,6 +174,9 @@ class LLMRequestHandler(BaseHTTPRequestHandler):
             self._respond_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found"})
 
     def do_POST(self) -> None:
+        if not self._check_auth() or not self._check_rate_limit():
+            return
+
         if GLOBAL_ENGINE is None:
             self._respond_json(
                 HTTPStatus.SERVICE_UNAVAILABLE,
@@ -217,6 +270,10 @@ class LLMRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Connection", "keep-alive")
         self.send_header("X-Request-ID", req_id)
+        rl = getattr(self, "_last_rate_limit", None)
+        if rl:
+            for k, v in rl.headers().items():
+                self.send_header(k, v)
         self._send_cors_headers()
         self.end_headers()
 
@@ -291,15 +348,6 @@ class LLMRequestHandler(BaseHTTPRequestHandler):
         }
         self._respond_json(HTTPStatus.OK, resp)
 
-    def _respond_json(self, status: HTTPStatus, data: Dict[str, Any]) -> None:
-        body = json.dumps(data, ensure_ascii=False).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self._send_cors_headers()
-        self.end_headers()
-        self.wfile.write(body)
-
     def log_message(self, format: str, *args: Any) -> None:
         log.info("%s - %s", self.address_string(), format % args)
 
@@ -310,9 +358,21 @@ def run_server(
     checkpoint: Optional[str] = None,
     tokenizer_path: str = "data/tokenizer/indic_spm.model",
     device: str = "auto",
+    api_keys: Optional[List[str]] = None,
+    rate_limit_rpm: float = 120.0,
 ) -> None:
     """Start the HTTP server on specified host and port."""
-    global GLOBAL_ENGINE, GLOBAL_MODEL_NAME
+    global GLOBAL_ENGINE, GLOBAL_MODEL_NAME, GLOBAL_AUTH, GLOBAL_RATE_LIMITER
+
+    if api_keys:
+        for k in api_keys:
+            GLOBAL_AUTH.add_key(k)
+        log.info("API Key authentication enabled (%d key(s) registered)", len(GLOBAL_AUTH.valid_keys))
+
+    GLOBAL_RATE_LIMITER = TokenBucketRateLimiter(
+        requests_per_minute=rate_limit_rpm,
+        burst=max(10.0, rate_limit_rpm / 6.0),
+    )
 
     resolved_device = (
         "cuda" if (device == "auto" and torch.cuda.is_available())
@@ -355,6 +415,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--checkpoint", type=str, default=None, help="Model checkpoint path")
     parser.add_argument("--tokenizer", type=str, default="data/tokenizer/indic_spm.model")
     parser.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "cpu"])
+    parser.add_argument(
+        "--api-key",
+        type=str,
+        action="append",
+        default=[],
+        help="Allowed API key(s) for Bearer authentication (flag can be repeated)",
+    )
+    parser.add_argument(
+        "--rate-limit",
+        type=float,
+        default=120.0,
+        help="Rate limit in requests per minute (default: 120.0)",
+    )
     return parser.parse_args()
 
 
@@ -366,4 +439,6 @@ if __name__ == "__main__":
         checkpoint=args.checkpoint,
         tokenizer_path=args.tokenizer,
         device=args.device,
+        api_keys=args.api_key,
+        rate_limit_rpm=args.rate_limit,
     )
