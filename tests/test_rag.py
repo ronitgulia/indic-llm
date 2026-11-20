@@ -32,6 +32,7 @@ from rag import (  # noqa: E402
     RAGResponse,
     SearchResult,
     format_rag_prompt,
+    maximal_marginal_relevance,
 )
 
 
@@ -217,4 +218,85 @@ def test_indic_rag_engine_end_to_end(dummy_rag_model: IndicLLM):
     assert response.citations[0]["citation_tag"] == "[संदर्भ 1]"
     assert "[संदर्भ 1]" in response.prompt
     assert len(response.answer) > 0
+
+
+def test_maximal_marginal_relevance_diversity():
+    # Query vector pointing along axis 0
+    query = torch.tensor([1.0, 0.0, 0.0], dtype=torch.float32)
+
+    # doc 0: very relevant [1.0, 0.1, 0.0]
+    # doc 1: very relevant duplicate of doc 0 [0.99, 0.15, 0.0]
+    # doc 2: diverse topic [0.7, 0.7, 0.0]
+    docs = torch.tensor(
+        [
+            [1.0, 0.1, 0.0],
+            [0.99, 0.15, 0.0],
+            [0.7, 0.7, 0.0],
+        ],
+        dtype=torch.float32,
+    )
+
+    # Pure relevance (lambda=1.0): picks doc 0 then doc 1 (the near duplicate)
+    selected_rel = maximal_marginal_relevance(query, docs, lambda_mult=1.0, top_k=2)
+    assert selected_rel == [0, 1]
+
+    # Diversity-seeking (lambda=0.3): picks doc 0 first, then prioritizes diverse doc 2 over duplicate doc 1
+    selected_div = maximal_marginal_relevance(query, docs, lambda_mult=0.3, top_k=2)
+    assert selected_div == [0, 2]
+
+
+def test_maximal_marginal_relevance_edge_cases():
+    query = torch.tensor([1.0, 0.0], dtype=torch.float32)
+    empty_docs = torch.empty((0, 2), dtype=torch.float32)
+    assert maximal_marginal_relevance(query, empty_docs, top_k=3) == []
+
+    docs = torch.tensor([[1.0, 0.0], [0.0, 1.0]], dtype=torch.float32)
+    assert maximal_marginal_relevance(query, docs, top_k=0) == []
+
+    # top_k > n_docs returns all docs
+    selected = maximal_marginal_relevance(query, docs, top_k=10)
+    assert len(selected) == 2
+
+
+def test_indic_dense_retriever_mmr(dummy_rag_model: IndicLLM, sample_indic_docs: List[IndicDocument]):
+    tok = DummyTokenizer()
+    dense = IndicDenseRetriever(
+        documents=sample_indic_docs,
+        model=dummy_rag_model,
+        tokenizer=tok,  # type: ignore[arg-type]
+    )
+
+    results = dense.retrieve_mmr("भारत", top_k=2, lambda_mult=0.5)
+    assert len(results) == 2
+    assert isinstance(results[0], SearchResult)
+    assert results[0].rank == 1
+    assert results[1].rank == 2
+
+
+def test_indic_rag_engine_mmr_answer(dummy_rag_model: IndicLLM):
+    tok = DummyTokenizer()
+    splitter = IndicTextSplitter(chunk_size=150, chunk_overlap=30)
+    dense = IndicDenseRetriever(model=dummy_rag_model, tokenizer=tok)  # type: ignore[arg-type]
+
+    engine = IndicRAGEngine(
+        model=dummy_rag_model,
+        tokenizer=tok,  # type: ignore[arg-type]
+        retriever=dense,
+        splitter=splitter,
+        device=torch.device("cpu"),
+    )
+
+    texts = [
+        "दिल्ली भारत का हृदय है।",
+        "दिल्ली भारत की राजधानी है।",
+        "मुंबई भारत की आर्थिक राजधानी है।",
+    ]
+    engine.index_texts(texts)
+
+    results = engine.retrieve("राजधानी", top_k=2, use_mmr=True, lambda_mult=0.5)
+    assert len(results) == 2
+
+    resp = engine.answer("राजधानी क्या है?", top_k=2, use_mmr=True, max_new_tokens=5)
+    assert isinstance(resp, RAGResponse)
+    assert len(resp.retrieved_docs) == 2
 
