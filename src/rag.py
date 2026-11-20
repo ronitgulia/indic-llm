@@ -311,6 +311,70 @@ class IndicBM25Retriever:
         return results
 
 
+def maximal_marginal_relevance(
+    query_embedding: torch.Tensor,
+    doc_embeddings: torch.Tensor,
+    lambda_mult: float = 0.5,
+    top_k: int = 4,
+) -> List[int]:
+    r"""
+    Maximal Marginal Relevance (MMR) re-ranking algorithm.
+    Optimizes a tradeoff between query relevance and diversity among selected documents:
+        MMR = argmax_{d in R \ S} [ lambda * sim(d, q) - (1 - lambda) * max_{s in S} sim(d, s) ]
+
+    Args:
+        query_embedding: 1D or 2D tensor of shape (dim,) or (1, dim).
+        doc_embeddings: 2D tensor of shape (N, dim).
+        lambda_mult: Diversity weight in [0.0, 1.0].
+                     1.0 corresponds to standard maximum inner-product / cosine similarity search.
+                     0.0 enforces maximal diversity from already selected documents.
+        top_k: Number of diverse documents to select.
+
+    Returns:
+        List of selected document indices (relative to doc_embeddings rows).
+    """
+    if doc_embeddings.numel() == 0 or top_k <= 0:
+        return []
+
+    if query_embedding.dim() == 1:
+        query_embedding = query_embedding.unsqueeze(0)
+
+    # Ensure L2 normalization
+    q_norm = F.normalize(query_embedding, p=2, dim=-1)  # (1, dim)
+    doc_norm = F.normalize(doc_embeddings, p=2, dim=-1)  # (N, dim)
+
+    # Precompute query-document similarities
+    query_sims = (q_norm @ doc_norm.t()).squeeze(0)  # (N,)
+    n_docs = doc_embeddings.size(0)
+    top_k = min(top_k, n_docs)
+
+    # First item is the one with highest similarity to query
+    selected: List[int] = [int(torch.argmax(query_sims).item())]
+    unselected = set(range(n_docs)) - {selected[0]}
+
+    # Precompute document-to-document similarity matrix
+    doc_sim_matrix = doc_norm @ doc_norm.t()  # (N, N)
+
+    while len(selected) < top_k and unselected:
+        best_idx = -1
+        best_score = float("-inf")
+
+        for idx in unselected:
+            relevance = float(query_sims[idx].item())
+            diversity_penalty = max(float(doc_sim_matrix[idx, s].item()) for s in selected)
+            mmr_score = lambda_mult * relevance - (1.0 - lambda_mult) * diversity_penalty
+
+            if mmr_score > best_score:
+                best_score = mmr_score
+                best_idx = idx
+
+        if best_idx != -1:
+            selected.append(best_idx)
+            unselected.remove(best_idx)
+
+    return selected
+
+
 class IndicDenseRetriever:
     """
     Dense semantic retriever utilizing IndicLLM representations.
@@ -400,6 +464,47 @@ class IndicDenseRetriever:
             )
         return results
 
+    def retrieve_mmr(
+        self,
+        query: str,
+        top_k: int = 3,
+        fetch_k: int = 20,
+        lambda_mult: float = 0.5,
+    ) -> List[SearchResult]:
+        """
+        Retrieve top_k diverse documents using Maximal Marginal Relevance (MMR).
+        First fetches top fetch_k candidates by cosine similarity, then reranks with MMR.
+        """
+        if not self.documents or self.doc_embeddings is None:
+            return []
+
+        query_emb = self._encode_texts([query])  # (1, dim)
+        scores = (query_emb @ self.doc_embeddings.t()).squeeze(0)  # (N,)
+
+        # Fetch candidate pool
+        actual_fetch_k = min(fetch_k, len(self.documents))
+        candidate_indices = torch.topk(scores, k=actual_fetch_k).indices.tolist()
+
+        candidate_embeddings = self.doc_embeddings[candidate_indices]
+        selected_rel_indices = maximal_marginal_relevance(
+            query_embedding=query_emb,
+            doc_embeddings=candidate_embeddings,
+            lambda_mult=lambda_mult,
+            top_k=top_k,
+        )
+
+        results: List[SearchResult] = []
+        for rank, rel_idx in enumerate(selected_rel_indices, 1):
+            original_idx = candidate_indices[rel_idx]
+            results.append(
+                SearchResult(
+                    document=self.documents[original_idx],
+                    score=float(scores[original_idx].item()),
+                    rank=rank,
+                )
+            )
+        return results
+
 
 class HybridRetriever:
     """
@@ -463,6 +568,18 @@ class HybridRetriever:
                 )
             )
         return results
+
+    def retrieve_mmr(
+        self,
+        query: str,
+        top_k: int = 3,
+        fetch_k: int = 20,
+        lambda_mult: float = 0.5,
+    ) -> List[SearchResult]:
+        """Delegate MMR diversity search to the dense retriever."""
+        return self.dense_retriever.retrieve_mmr(
+            query=query, top_k=top_k, fetch_k=fetch_k, lambda_mult=lambda_mult
+        )
 
 
 def format_rag_prompt(
@@ -534,8 +651,19 @@ class IndicRAGEngine:
         self.retriever.index_documents(docs)
         return len(docs)
 
-    def retrieve(self, query: str, top_k: int = 3) -> List[SearchResult]:
-        """Retrieve relevant document chunks for a query."""
+    def retrieve(
+        self,
+        query: str,
+        top_k: int = 3,
+        use_mmr: bool = False,
+        lambda_mult: float = 0.5,
+        fetch_k: int = 20,
+    ) -> List[SearchResult]:
+        """Retrieve relevant document chunks for a query with optional MMR diversity."""
+        if use_mmr and hasattr(self.retriever, "retrieve_mmr"):
+            return self.retriever.retrieve_mmr(
+                query, top_k=top_k, fetch_k=fetch_k, lambda_mult=lambda_mult
+            )
         return self.retriever.retrieve(query, top_k=top_k)
 
     @torch.no_grad()
@@ -547,9 +675,11 @@ class IndicRAGEngine:
         temperature: float = 0.3,
         top_p: float = 0.9,
         system_prompt: Optional[str] = None,
+        use_mmr: bool = False,
+        lambda_mult: float = 0.5,
     ) -> RAGResponse:
         """Retrieve context, synthesize answer with citation tags, and return RAGResponse."""
-        retrieved_docs = self.retrieve(query, top_k=top_k)
+        retrieved_docs = self.retrieve(query, top_k=top_k, use_mmr=use_mmr, lambda_mult=lambda_mult)
         prompt = format_rag_prompt(query, retrieved_docs, system_prompt=system_prompt)
 
         # Autoregressive generation
