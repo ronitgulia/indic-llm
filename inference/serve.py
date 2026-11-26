@@ -40,6 +40,8 @@ from chat import format_instruct_prompt, load_model
 from engine import GenerationConfig, InferenceEngine
 from rate_limiter import APIKeyAuthenticator, RateLimitResult, TokenBucketRateLimiter
 
+from metrics import GLOBAL_METRICS
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
@@ -129,6 +131,7 @@ class LLMRequestHandler(BaseHTTPRequestHandler):
         result = GLOBAL_RATE_LIMITER.check(client_id)
         self._last_rate_limit = result
         if not result.allowed:
+            GLOBAL_METRICS.rate_limit_exceeded_total.inc(1.0, {"client": client_id})
             self._respond_json(
                 HTTPStatus.TOO_MANY_REQUESTS,
                 {
@@ -150,6 +153,15 @@ class LLMRequestHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         if self.path == "/health":
             self._respond_json(HTTPStatus.OK, {"status": "healthy", "model": GLOBAL_MODEL_NAME})
+            return
+        elif self.path == "/metrics":
+            output = GLOBAL_METRICS.render_prometheus().encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+            self.send_header("Content-Length", str(len(output)))
+            self._send_cors_headers()
+            self.end_headers()
+            self.wfile.write(output)
             return
 
         if not self._check_auth() or not self._check_rate_limit():
@@ -242,25 +254,41 @@ class LLMRequestHandler(BaseHTTPRequestHandler):
         created = int(time.time())
 
         stream = payload.get("stream", False)
-        if stream:
-            self._stream_chat_response(req_id, created, prompt, config)
-        else:
-            assert GLOBAL_ENGINE is not None
-            text, _ = GLOBAL_ENGINE.generate(prompt, config)
-            resp = {
-                "id": req_id,
-                "object": "chat.completion",
-                "created": created,
-                "model": GLOBAL_MODEL_NAME,
-                "choices": [
-                    {
-                        "index": 0,
-                        "message": {"role": "assistant", "content": text.strip()},
-                        "finish_reason": "stop",
-                    }
-                ],
-            }
-            self._respond_json(HTTPStatus.OK, resp, req_id=req_id)
+        start_time = time.time()
+        GLOBAL_METRICS.active_requests.inc(1.0, {"endpoint": "/v1/chat/completions"})
+        try:
+            if stream:
+                self._stream_chat_response(req_id, created, prompt, config)
+            else:
+                assert GLOBAL_ENGINE is not None
+                text, _ = GLOBAL_ENGINE.generate(prompt, config)
+                resp = {
+                    "id": req_id,
+                    "object": "chat.completion",
+                    "created": created,
+                    "model": GLOBAL_MODEL_NAME,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": text.strip()},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                }
+                GLOBAL_METRICS.tokens_generated_total.inc(
+                    float(len(text.split())), {"model": GLOBAL_MODEL_NAME}
+                )
+                self._respond_json(HTTPStatus.OK, resp, req_id=req_id)
+            elapsed = time.time() - start_time
+            GLOBAL_METRICS.request_duration_seconds.observe(
+                elapsed, {"endpoint": "/v1/chat/completions"}
+            )
+            GLOBAL_METRICS.requests_total.inc(
+                1.0,
+                {"endpoint": "/v1/chat/completions", "method": "POST", "status": "200"},
+            )
+        finally:
+            GLOBAL_METRICS.active_requests.dec(1.0, {"endpoint": "/v1/chat/completions"})
 
     def _stream_chat_response(
         self, req_id: str, created: int, prompt: str, config: GenerationConfig
@@ -281,6 +309,7 @@ class LLMRequestHandler(BaseHTTPRequestHandler):
         last_heartbeat = time.time()
         try:
             for chunk_text, _ in GLOBAL_ENGINE.generate_stream(prompt, config):
+                GLOBAL_METRICS.tokens_generated_total.inc(1.0, {"model": GLOBAL_MODEL_NAME})
                 # Send SSE comment heartbeat if > 15s since last write
                 now = time.time()
                 if now - last_heartbeat > 15.0:
@@ -331,22 +360,37 @@ class LLMRequestHandler(BaseHTTPRequestHandler):
         req_id = f"cmpl-{uuid.uuid4().hex[:12]}"
         created = int(time.time())
 
-        assert GLOBAL_ENGINE is not None
-        text, _ = GLOBAL_ENGINE.generate(prompt, config)
-        resp = {
-            "id": req_id,
-            "object": "text_completion",
-            "created": created,
-            "model": GLOBAL_MODEL_NAME,
-            "choices": [
-                {
-                    "text": text,
-                    "index": 0,
-                    "finish_reason": "stop",
-                }
-            ],
-        }
-        self._respond_json(HTTPStatus.OK, resp)
+        start_time = time.time()
+        GLOBAL_METRICS.active_requests.inc(1.0, {"endpoint": "/v1/completions"})
+        try:
+            assert GLOBAL_ENGINE is not None
+            text, _ = GLOBAL_ENGINE.generate(prompt, config)
+            resp = {
+                "id": req_id,
+                "object": "text_completion",
+                "created": created,
+                "model": GLOBAL_MODEL_NAME,
+                "choices": [
+                    {
+                        "text": text,
+                        "index": 0,
+                        "finish_reason": "stop",
+                    }
+                ],
+            }
+            GLOBAL_METRICS.tokens_generated_total.inc(
+                float(len(text.split())), {"model": GLOBAL_MODEL_NAME}
+            )
+            self._respond_json(HTTPStatus.OK, resp)
+            elapsed = time.time() - start_time
+            GLOBAL_METRICS.request_duration_seconds.observe(
+                elapsed, {"endpoint": "/v1/completions"}
+            )
+            GLOBAL_METRICS.requests_total.inc(
+                1.0, {"endpoint": "/v1/completions", "method": "POST", "status": "200"}
+            )
+        finally:
+            GLOBAL_METRICS.active_requests.dec(1.0, {"endpoint": "/v1/completions"})
 
     def log_message(self, format: str, *args: Any) -> None:
         log.info("%s - %s", self.address_string(), format % args)
@@ -395,6 +439,7 @@ def run_server(
         GLOBAL_MODEL_NAME = "indic-llm-demo"
 
     GLOBAL_ENGINE = InferenceEngine(model, tokenizer, device=torch.device(resolved_device))
+    GLOBAL_METRICS.model_loaded.set(1.0, {"model": GLOBAL_MODEL_NAME})
 
     server_address = (host, port)
     httpd = ThreadingHTTPServer(server_address, LLMRequestHandler)
