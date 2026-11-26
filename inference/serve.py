@@ -38,6 +38,7 @@ except ImportError:
 
 from chat import format_instruct_prompt, load_model
 from engine import GenerationConfig, InferenceEngine
+from health import GLOBAL_HEALTH
 from rate_limiter import APIKeyAuthenticator, RateLimitResult, TokenBucketRateLimiter
 
 from metrics import GLOBAL_METRICS
@@ -151,8 +152,13 @@ class LLMRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self) -> None:
-        if self.path == "/health":
-            self._respond_json(HTTPStatus.OK, {"status": "healthy", "model": GLOBAL_MODEL_NAME})
+        if self.path in ("/health", "/health/live"):
+            self._respond_json(HTTPStatus.OK, GLOBAL_HEALTH.check_liveness())
+            return
+        elif self.path == "/health/ready":
+            is_ready, details = GLOBAL_HEALTH.check_readiness(GLOBAL_ENGINE, GLOBAL_MODEL_NAME)
+            status = HTTPStatus.OK if is_ready else HTTPStatus.SERVICE_UNAVAILABLE
+            self._respond_json(status, details)
             return
         elif self.path == "/metrics":
             output = GLOBAL_METRICS.render_prometheus().encode("utf-8")
