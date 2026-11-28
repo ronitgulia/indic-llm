@@ -36,6 +36,7 @@ try:
 except ImportError:
     from src.model import IndicLLM, ModelConfig  # type: ignore[no-redef]
 
+from batching import DynamicBatchQueue
 from chat import format_instruct_prompt, load_model
 from engine import GenerationConfig, InferenceEngine
 from health import GLOBAL_HEALTH
@@ -54,6 +55,7 @@ GLOBAL_ENGINE: Optional[InferenceEngine] = None
 GLOBAL_MODEL_NAME: str = "indic-llm-base"
 GLOBAL_AUTH = APIKeyAuthenticator()
 GLOBAL_RATE_LIMITER = TokenBucketRateLimiter(requests_per_minute=120.0, burst=20.0)
+GLOBAL_BATCH_QUEUE: Optional[DynamicBatchQueue] = None
 
 
 def format_chat_messages(messages: List[Dict[str, str]]) -> str:
@@ -267,7 +269,10 @@ class LLMRequestHandler(BaseHTTPRequestHandler):
                 self._stream_chat_response(req_id, created, prompt, config)
             else:
                 assert GLOBAL_ENGINE is not None
-                text, _ = GLOBAL_ENGINE.generate(prompt, config)
+                if GLOBAL_BATCH_QUEUE is not None:
+                    text, _ = GLOBAL_BATCH_QUEUE.submit(prompt, config)
+                else:
+                    text, _ = GLOBAL_ENGINE.generate(prompt, config)
                 resp = {
                     "id": req_id,
                     "object": "chat.completion",
@@ -370,7 +375,10 @@ class LLMRequestHandler(BaseHTTPRequestHandler):
         GLOBAL_METRICS.active_requests.inc(1.0, {"endpoint": "/v1/completions"})
         try:
             assert GLOBAL_ENGINE is not None
-            text, _ = GLOBAL_ENGINE.generate(prompt, config)
+            if GLOBAL_BATCH_QUEUE is not None:
+                text, _ = GLOBAL_BATCH_QUEUE.submit(prompt, config)
+            else:
+                text, _ = GLOBAL_ENGINE.generate(prompt, config)
             resp = {
                 "id": req_id,
                 "object": "text_completion",
@@ -412,7 +420,7 @@ def run_server(
     rate_limit_rpm: float = 120.0,
 ) -> None:
     """Start the HTTP server on specified host and port."""
-    global GLOBAL_ENGINE, GLOBAL_MODEL_NAME, GLOBAL_AUTH, GLOBAL_RATE_LIMITER
+    global GLOBAL_ENGINE, GLOBAL_MODEL_NAME, GLOBAL_AUTH, GLOBAL_RATE_LIMITER, GLOBAL_BATCH_QUEUE
 
     if api_keys:
         for k in api_keys:
@@ -447,6 +455,13 @@ def run_server(
     GLOBAL_ENGINE = InferenceEngine(model, tokenizer, device=torch.device(resolved_device))
     GLOBAL_METRICS.model_loaded.set(1.0, {"model": GLOBAL_MODEL_NAME})
 
+    GLOBAL_BATCH_QUEUE = DynamicBatchQueue(
+        generate_fn=GLOBAL_ENGINE.generate,
+        max_batch_size=8,
+        max_wait_ms=15.0,
+    )
+    GLOBAL_BATCH_QUEUE.start()
+
     server_address = (host, port)
     httpd = ThreadingHTTPServer(server_address, LLMRequestHandler)
     log.info("Indic LLM API server listening on http://%s:%d", host, port)
@@ -456,6 +471,8 @@ def run_server(
         httpd.serve_forever()
     except KeyboardInterrupt:
         log.info("Server shutting down...")
+        if GLOBAL_BATCH_QUEUE is not None:
+            GLOBAL_BATCH_QUEUE.stop()
         httpd.server_close()
 
 
