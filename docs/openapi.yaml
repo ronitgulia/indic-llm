@@ -1,0 +1,304 @@
+openapi: 3.1.0
+info:
+  title: IndicLLM API
+  description: >
+    OpenAI-compatible HTTP inference and serving API for IndicLLM.
+    Supports streaming Server-Sent Events (SSE), batch generation,
+    Bearer token & X-API-Key authentication, sliding token bucket rate limiting,
+    dynamic continuous request batching, and Prometheus metrics.
+  version: 1.0.0
+servers:
+  - url: http://localhost:8000
+    description: Local Serving Instance
+
+paths:
+  /v1/chat/completions:
+    post:
+      summary: Create chat completion
+      description: Generate streaming (SSE) or batch chat completion from multi-turn messages.
+      operationId: createChatCompletion
+      security:
+        - BearerAuth: []
+        - ApiKeyAuth: []
+        - {}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - messages
+              properties:
+                model:
+                  type: string
+                  default: indic-llm-base
+                messages:
+                  type: array
+                  items:
+                    type: object
+                    required:
+                      - role
+                      - content
+                    properties:
+                      role:
+                        type: string
+                        enum: [system, user, assistant]
+                      content:
+                        type: string
+                temperature:
+                  type: number
+                  default: 0.8
+                top_p:
+                  type: number
+                  default: 0.92
+                top_k:
+                  type: integer
+                  default: 50
+                max_tokens:
+                  type: integer
+                  default: 256
+                stream:
+                  type: boolean
+                  default: false
+                stop:
+                  oneOf:
+                    - type: string
+                    - type: array
+                      items:
+                        type: string
+                response_format:
+                  type: object
+                  properties:
+                    type:
+                      type: string
+                      enum: [text, json_object]
+      responses:
+        '200':
+          description: Successful completion or streaming event stream
+          headers:
+            X-Request-ID:
+              schema:
+                type: string
+            RateLimit-Limit:
+              schema:
+                type: integer
+            RateLimit-Remaining:
+              schema:
+                type: integer
+            RateLimit-Reset:
+              schema:
+                type: integer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChatCompletionResponse'
+            text/event-stream:
+              schema:
+                type: string
+        '400':
+          description: Malformed JSON or invalid payload
+        '401':
+          description: Unauthorized - missing or invalid API key
+        '429':
+          description: Rate limit exceeded
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+        '503':
+          description: Engine unavailable or server shutting down
+
+  /v1/completions:
+    post:
+      summary: Create text completion
+      description: Generates completion for raw prompt string.
+      operationId: createCompletion
+      security:
+        - BearerAuth: []
+        - ApiKeyAuth: []
+        - {}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - prompt
+              properties:
+                prompt:
+                  type: string
+                max_tokens:
+                  type: integer
+                  default: 256
+                temperature:
+                  type: number
+                  default: 0.8
+                top_p:
+                  type: number
+                  default: 0.92
+      responses:
+        '200':
+          description: Successful completion
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TextCompletionResponse'
+
+  /v1/models:
+    get:
+      summary: List models
+      description: Lists active loaded model metadata.
+      operationId: listModels
+      responses:
+        '200':
+          description: Model list
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  object:
+                    type: string
+                    example: list
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id:
+                          type: string
+                        object:
+                          type: string
+                          example: model
+                        created:
+                          type: integer
+                        owned_by:
+                          type: string
+
+  /health/live:
+    get:
+      summary: Liveness probe
+      description: Fast endpoint confirming the process is alive.
+      responses:
+        '200':
+          description: Process alive
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: alive
+                  uptime_seconds:
+                    type: number
+                  pid:
+                    type: integer
+
+  /health/ready:
+    get:
+      summary: Readiness probe
+      description: Deep check validating engine readiness, weights, and memory.
+      responses:
+        '200':
+          description: Service ready to handle traffic
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: ready
+                  model_name:
+                    type: string
+        '503':
+          description: Service not ready
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: not_ready
+                  reason:
+                    type: string
+
+  /metrics:
+    get:
+      summary: Prometheus metrics
+      description: Returns operational metrics in Prometheus 0.0.4 text exposition format.
+      responses:
+        '200':
+          description: Prometheus metrics
+          content:
+            text/plain:
+              schema:
+                type: string
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-API-Key
+
+  schemas:
+    ChatCompletionResponse:
+      type: object
+      properties:
+        id:
+          type: string
+        object:
+          type: string
+          example: chat.completion
+        created:
+          type: integer
+        model:
+          type: string
+        choices:
+          type: array
+          items:
+            type: object
+            properties:
+              index:
+                type: integer
+              message:
+                type: object
+                properties:
+                  role:
+                    type: string
+                  content:
+                    type: string
+              finish_reason:
+                type: string
+
+    TextCompletionResponse:
+      type: object
+      properties:
+        id:
+          type: string
+        object:
+          type: string
+          example: text_completion
+        created:
+          type: integer
+        model:
+          type: string
+        choices:
+          type: array
+          items:
+            type: object
+            properties:
+              text:
+                type: string
+              index:
+                type: integer
+              finish_reason:
+                type: string
