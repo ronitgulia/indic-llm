@@ -16,7 +16,9 @@ import argparse
 import json
 import logging
 import os
+import signal
 import sys
+import threading
 import time
 import uuid
 from http import HTTPStatus
@@ -56,6 +58,7 @@ GLOBAL_MODEL_NAME: str = "indic-llm-base"
 GLOBAL_AUTH = APIKeyAuthenticator()
 GLOBAL_RATE_LIMITER = TokenBucketRateLimiter(requests_per_minute=120.0, burst=20.0)
 GLOBAL_BATCH_QUEUE: Optional[DynamicBatchQueue] = None
+SHUTDOWN_EVENT = threading.Event()
 
 
 def format_chat_messages(messages: List[Dict[str, str]]) -> str:
@@ -157,7 +160,15 @@ class LLMRequestHandler(BaseHTTPRequestHandler):
         if self.path in ("/health", "/health/live"):
             self._respond_json(HTTPStatus.OK, GLOBAL_HEALTH.check_liveness())
             return
-        elif self.path == "/health/ready":
+
+        if SHUTDOWN_EVENT.is_set():
+            self._respond_json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                {"error": {"message": "Server is shutting down; rejecting new traffic", "type": "server_draining"}},
+            )
+            return
+
+        if self.path == "/health/ready":
             is_ready, details = GLOBAL_HEALTH.check_readiness(GLOBAL_ENGINE, GLOBAL_MODEL_NAME)
             status = HTTPStatus.OK if is_ready else HTTPStatus.SERVICE_UNAVAILABLE
             self._respond_json(status, details)
@@ -194,6 +205,13 @@ class LLMRequestHandler(BaseHTTPRequestHandler):
             self._respond_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found"})
 
     def do_POST(self) -> None:
+        if SHUTDOWN_EVENT.is_set():
+            self._respond_json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                {"error": {"message": "Server is shutting down; rejecting new traffic", "type": "server_draining"}},
+            )
+            return
+
         if not self._check_auth() or not self._check_rate_limit():
             return
 
@@ -467,12 +485,39 @@ def run_server(
     log.info("Indic LLM API server listening on http://%s:%d", host, port)
     log.info("Endpoints: /v1/chat/completions | /v1/completions | /v1/models | /health")
 
-    try:
-        httpd.serve_forever()
-    except KeyboardInterrupt:
-        log.info("Server shutting down...")
+    def handle_shutdown(signum: int, frame: Any) -> None:
+        log.info("Received termination signal (%d). Commencing graceful request drain...", signum)
+        SHUTDOWN_EVENT.set()
+
+        # Allow in-flight requests up to 10s to complete
+        drain_deadline = time.time() + 10.0
+        while GLOBAL_METRICS.active_requests.get() > 0 and time.time() < drain_deadline:
+            time.sleep(0.1)
+
+        active = GLOBAL_METRICS.active_requests.get()
+        if active > 0:
+            log.warning("Drain timeout reached with %d active request(s) remaining.", int(active))
+        else:
+            log.info("All active requests successfully drained.")
+
         if GLOBAL_BATCH_QUEUE is not None:
             GLOBAL_BATCH_QUEUE.stop()
+
+        threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+    # Register OS termination signals
+    try:
+        signal.signal(signal.SIGINT, handle_shutdown)
+        if hasattr(signal, "SIGTERM"):
+            signal.signal(signal.SIGTERM, handle_shutdown)
+    except (ValueError, AttributeError):
+        pass
+
+    try:
+        httpd.serve_forever()
+    except (KeyboardInterrupt, SystemExit):
+        log.info("Server terminated.")
+    finally:
         httpd.server_close()
 
 
