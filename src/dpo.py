@@ -12,14 +12,16 @@ Post-training preference alignment using Direct Preference Optimization:
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import logging
+import math
 import os
 import random
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import sentencepiece as spm
 import torch
@@ -199,19 +201,22 @@ def compute_sequence_logps(
     inputs: torch.Tensor,
     targets: torch.Tensor,
     ignore_index: int = IGNORE_INDEX,
+    average_log_prob: bool = False,
 ) -> torch.Tensor:
     """
-    Compute total log-probability of target response tokens.
+    Compute total (or token-averaged) log-probability of target response tokens.
 
     Parameters
     ----------
-    model        : IndicLLM model
-    inputs       : (B, T) input token IDs
-    targets      : (B, T) target token IDs with prompt tokens masked as ignore_index
+    model            : IndicLLM model
+    inputs           : (B, T) input token IDs
+    targets          : (B, T) target token IDs with prompt tokens masked as ignore_index
+    ignore_index     : Mask token ID excluded from log-probability sum
+    average_log_prob : If True, divide sum by number of non-masked response tokens
 
     Returns
     -------
-    log_probs    : (B,) sum of log-probabilities over valid response tokens
+    log_probs    : (B,) log-probabilities over valid response tokens
     """
     logits, _ = model(inputs)  # (B, T, vocab_size)
     log_probs = F.log_softmax(logits, dim=-1)
@@ -227,7 +232,11 @@ def compute_sequence_logps(
 
     # Zero out masked tokens
     per_token_logps = per_token_logps * mask.float()
-    return per_token_logps.sum(dim=-1)
+    summed = per_token_logps.sum(dim=-1)
+    if average_log_prob:
+        token_counts = mask.sum(dim=-1).clamp(min=1).float()
+        return summed / token_counts
+    return summed
 
 
 def dpo_loss(
@@ -236,9 +245,10 @@ def dpo_loss(
     ref_chosen_logps: torch.Tensor,
     ref_rejected_logps: torch.Tensor,
     beta: float = 0.1,
+    label_smoothing: float = 0.0,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
-    Direct Preference Optimization (DPO) loss calculation.
+    Direct Preference Optimization (DPO) / conservative DPO (cDPO) loss calculation.
 
     Parameters
     ----------
@@ -247,6 +257,7 @@ def dpo_loss(
     ref_chosen_logps      : (B,) log p_ref(y_w | x)
     ref_rejected_logps    : (B,) log p_ref(y_l | x)
     beta                  : DPO temperature hyperparameter (typical range 0.05 - 0.2)
+    label_smoothing       : Label smoothing factor epsilon in [0, 0.5) for cDPO
 
     Returns
     -------
@@ -254,16 +265,37 @@ def dpo_loss(
     chosen_rewards        : (B,) implicit reward for chosen response
     rejected_rewards      : (B,) implicit reward for rejected response
     """
+    if not 0.0 <= label_smoothing < 0.5:
+        raise ValueError(f"label_smoothing must be in [0.0, 0.5), got {label_smoothing}")
+
     pi_logratios = policy_chosen_logps - policy_rejected_logps
     ref_logratios = ref_chosen_logps - ref_rejected_logps
 
     logits = beta * (pi_logratios - ref_logratios)
-    losses = -F.logsigmoid(logits)
+    losses = (
+        -F.logsigmoid(logits) * (1.0 - label_smoothing)
+        - F.logsigmoid(-logits) * label_smoothing
+    )
 
     chosen_rewards = beta * (policy_chosen_logps - ref_chosen_logps).detach()
     rejected_rewards = beta * (policy_rejected_logps - ref_rejected_logps).detach()
 
     return losses.mean(), chosen_rewards, rejected_rewards
+
+
+def get_dpo_lr(
+    step: int,
+    warmup_steps: int,
+    max_steps: int,
+    base_lr: float,
+    min_lr: float,
+) -> float:
+    """Linear warmup followed by cosine decay for DPO optimization."""
+    if step < warmup_steps:
+        return base_lr * (step + 1) / max(1, warmup_steps)
+    progress = (step - warmup_steps) / max(1, max_steps - warmup_steps)
+    progress = min(max(progress, 0.0), 1.0)
+    return min_lr + 0.5 * (base_lr - min_lr) * (1.0 + math.cos(math.pi * progress))
 
 
 # ─────────────────────────────────────────
@@ -293,6 +325,7 @@ class DPOConfig:
 
     # Hyperparameters
     beta: float = 0.1
+    label_smoothing: float = 0.0
     batch_size: int = 2
     grad_accumulation_steps: int = 8  # Effective batch size = 16
     learning_rate: float = 1e-6       # DPO requires small LR
@@ -343,23 +376,28 @@ class DPOConfig:
 class DPOTrainer:
     """Manages policy vs reference model alignment via DPO."""
 
-    def __init__(self, cfg: DPOConfig):
+    def __init__(self, cfg: DPOConfig, tokenizer: Optional[Any] = None):
         self.cfg = cfg
         self.device = torch.device(cfg.resolved_device)
 
         random.seed(cfg.seed)
         torch.manual_seed(cfg.seed)
 
-        # Tokenizer
-        self.tokenizer = spm.SentencePieceProcessor()
-        self.tokenizer.load(cfg.tokenizer_path)
+        # Tokenizer (allow injecting mock/custom tokenizer in tests)
+        if tokenizer is not None:
+            self.tokenizer = tokenizer
+        else:
+            if not os.path.exists(cfg.tokenizer_path):
+                raise FileNotFoundError(f"Tokenizer not found: {cfg.tokenizer_path}")
+            self.tokenizer = spm.SentencePieceProcessor()
+            self.tokenizer.load(cfg.tokenizer_path)
 
         # Policy model (trainable)
         self.policy_model = self._load_or_build_model()
         self.policy_model.train()
 
-        # Reference model (frozen)
-        self.ref_model = self._load_or_build_model()
+        # Reference model (frozen exact clone of initial policy weights)
+        self.ref_model = copy.deepcopy(self.policy_model)
         self.ref_model.eval()
         for p in self.ref_model.parameters():
             p.requires_grad = False
@@ -373,6 +411,7 @@ class DPOTrainer:
 
         self.train_loader, self.val_loader = self._build_dataloaders()
         self._best_margin: float = float("-inf")
+        self._saved_checkpoints: List[Tuple[float, str]] = []
 
     def _load_or_build_model(self) -> IndicLLM:
         if self.cfg.base_checkpoint and os.path.exists(self.cfg.base_checkpoint):
@@ -408,14 +447,23 @@ class DPOTrainer:
             max_samples=self.cfg.max_samples,
             seed=self.cfg.seed,
         )
-        n_val = max(1, int(len(dataset) * self.cfg.val_fraction))
-        n_train = len(dataset) - n_val
+        if len(dataset) == 0:
+            raise ValueError(f"No valid preference pairs loaded from {self.cfg.data_path}")
 
-        generator = torch.Generator().manual_seed(self.cfg.seed)
-        train_ds, val_ds = random_split(dataset, [n_train, n_val], generator=generator)
+        if len(dataset) == 1:
+            train_ds = dataset
+            val_ds = dataset
+        else:
+            n_val = max(1, int(len(dataset) * self.cfg.val_fraction))
+            if n_val >= len(dataset):
+                n_val = len(dataset) - 1
+            n_train = len(dataset) - n_val
+            generator = torch.Generator().manual_seed(self.cfg.seed)
+            train_ds, val_ds = random_split(dataset, [n_train, n_val], generator=generator)
 
+        use_drop_last = len(train_ds) >= self.cfg.batch_size
         train_loader = DataLoader(
-            train_ds, batch_size=self.cfg.batch_size, shuffle=True, drop_last=True
+            train_ds, batch_size=self.cfg.batch_size, shuffle=True, drop_last=use_drop_last
         )
         val_loader = DataLoader(
             val_ds, batch_size=self.cfg.batch_size, shuffle=False, drop_last=False
@@ -446,7 +494,12 @@ class DPOTrainer:
             ref_r_logps = compute_sequence_logps(self.ref_model, r_in, r_tgt)
 
             loss, c_rewards, r_rewards = dpo_loss(
-                pi_c_logps, pi_r_logps, ref_c_logps, ref_r_logps, beta=self.cfg.beta
+                pi_c_logps,
+                pi_r_logps,
+                ref_c_logps,
+                ref_r_logps,
+                beta=self.cfg.beta,
+                label_smoothing=self.cfg.label_smoothing,
             )
 
             total_loss += loss.item()
@@ -462,6 +515,32 @@ class DPOTrainer:
         accuracy = correct_prefs / max(1, total_pairs)
         return avg_loss, avg_margin, accuracy
 
+    def save_checkpoint(self, step: int, val_margin: Optional[float] = None) -> str:
+        """Persist policy checkpoint and prune older checkpoints beyond keep_best_n."""
+        os.makedirs(self.cfg.output_dir, exist_ok=True)
+        ckpt_path = os.path.join(self.cfg.output_dir, f"dpo_step_{step:05d}.pt")
+        payload = {
+            "step": step,
+            "model_state_dict": self.policy_model.state_dict(),
+            "optimizer_state_dict": self.optimizer.state_dict(),
+            "config": asdict(self.cfg),
+            "val_margin": val_margin,
+        }
+        torch.save(payload, ckpt_path)
+        log.info("Saved DPO checkpoint -> %s", ckpt_path)
+
+        if val_margin is not None and self.cfg.keep_best_n > 0:
+            self._saved_checkpoints.append((val_margin, ckpt_path))
+            self._saved_checkpoints.sort(key=lambda item: item[0], reverse=True)
+            while len(self._saved_checkpoints) > self.cfg.keep_best_n:
+                _, worst_path = self._saved_checkpoints.pop()
+                if os.path.exists(worst_path) and worst_path != ckpt_path:
+                    try:
+                        os.remove(worst_path)
+                    except OSError:
+                        pass
+        return ckpt_path
+
     def train(self) -> None:
         cfg = self.cfg
         log.info("Starting DPO training: %d steps | beta=%.2f | lr=%.2e", cfg.max_steps, cfg.beta, cfg.learning_rate)
@@ -471,6 +550,7 @@ class DPOTrainer:
         running_loss = 0.0
         t_start = time.time()
         train_iter = iter(self.train_loader)
+        self.optimizer.zero_grad(set_to_none=True)
 
         while step < cfg.max_steps:
             try:
@@ -490,7 +570,12 @@ class DPOTrainer:
             pi_r_logps = compute_sequence_logps(self.policy_model, r_in, r_tgt)
 
             loss, _, _ = dpo_loss(
-                pi_c_logps, pi_r_logps, ref_c_logps, ref_r_logps, beta=cfg.beta
+                pi_c_logps,
+                pi_r_logps,
+                ref_c_logps,
+                ref_r_logps,
+                beta=cfg.beta,
+                label_smoothing=cfg.label_smoothing,
             )
             loss_scaled = loss / cfg.grad_accumulation_steps
             loss_scaled.backward()
@@ -499,20 +584,33 @@ class DPOTrainer:
             micro_step += 1
 
             if micro_step % cfg.grad_accumulation_steps == 0:
+                lr = get_dpo_lr(step, cfg.warmup_steps, cfg.max_steps, cfg.learning_rate, cfg.min_lr)
+                for param_group in self.optimizer.param_groups:
+                    param_group["lr"] = lr
+
                 torch.nn.utils.clip_grad_norm_(self.policy_model.parameters(), cfg.grad_clip)
                 self.optimizer.step()
-                self.optimizer.zero_grad()
+                self.optimizer.zero_grad(set_to_none=True)
                 step += 1
 
                 if step % cfg.log_every == 0:
                     avg_loss = running_loss / (cfg.log_every * cfg.grad_accumulation_steps)
-                    log.info("step %4d/%d | dpo_loss %.4f", step, cfg.max_steps, avg_loss)
+                    log.info("step %4d/%d | lr %.2e | dpo_loss %.4f", step, cfg.max_steps, lr, avg_loss)
                     running_loss = 0.0
 
+                val_margin: Optional[float] = None
                 if step % cfg.eval_every == 0 or step == cfg.max_steps:
                     val_loss, val_margin, val_acc = self.evaluate()
-                    log.info("  [Validation] step %d: loss=%.4f | margin=%.4f | accuracy=%.1f%%",
-                             step, val_loss, val_margin, val_acc * 100.0)
+                    log.info(
+                        "  [Validation] step %d: loss=%.4f | margin=%.4f | accuracy=%.1f%%",
+                        step,
+                        val_loss,
+                        val_margin,
+                        val_acc * 100.0,
+                    )
+
+                if (cfg.save_every > 0 and step % cfg.save_every == 0) or step == cfg.max_steps:
+                    self.save_checkpoint(step, val_margin=val_margin)
 
         log.info("DPO alignment completed in %.1f minutes", (time.time() - t_start) / 60.0)
 
