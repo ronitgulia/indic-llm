@@ -234,6 +234,10 @@ class IndicTextCleaner:
         text = normalize_unicode(text)
         text = strip_noise(text)
 
+        if len(text) < self._qf.cfg.min_chars:
+            self.n_too_short += 1
+            return None
+
         if not self._qf.is_valid(text):
             self.n_low_quality += 1
             return None
@@ -257,6 +261,7 @@ class IndicTextCleaner:
         return {
             "seen": self.n_seen,
             "passed": self.n_passed,
+            "too_short": self.n_too_short,
             "low_quality": self.n_low_quality,
             "duplicate": self.n_duplicate,
         }
@@ -266,8 +271,8 @@ class IndicTextCleaner:
         s = self.stats()
         retention = 100.0 * s["passed"] / max(1, s["seen"])
         log.info(
-            "Stats — seen: %d | passed: %d (%.1f%%) | low_quality: %d | dup: %d",
-            s["seen"], s["passed"], retention, s["low_quality"], s["duplicate"],
+            "Stats — seen: %d | passed: %d (%.1f%%) | too_short: %d | low_quality: %d | dup: %d",
+            s["seen"], s["passed"], retention, s["too_short"], s["low_quality"], s["duplicate"],
         )
 
 
@@ -379,33 +384,38 @@ def clean_corpus(
             n_in += 1
             try:
                 obj = json.loads(raw_line)
-                raw_text = extractor(obj)
-                if raw_text is None:
-                    continue
 
-                clean_text = cleaner.clean(raw_text)
-                if clean_text is None:
-                    continue
-
-                # Write cleaned record preserving schema key
+                # Write cleaned record preserving schema key without double-counting stats
                 if schema == "sangraha":
+                    raw_text = extractor(obj)
+                    if raw_text is None:
+                        continue
+                    clean_text = cleaner.clean(raw_text)
+                    if clean_text is None:
+                        continue
                     record = {"text": clean_text}
                 elif schema == "parallel":
-                    # Re-extract clean Hindi and English separately
                     tr = obj.get("translation", {})
-                    hi_clean = cleaner.clean(normalize_unicode(tr.get("hi", "")))
-                    en_text = tr.get("en", "").strip()
-                    if hi_clean is None:
-                        cleaner.n_passed -= 1
+                    hi_raw = tr.get("hi", "")
+                    if not hi_raw:
                         continue
-                    record = {"hi": hi_clean, "en": en_text}
-                    # Undo double-count from second clean() call
-                    cleaner.n_seen -= 1
-                    cleaner.n_passed -= 1
+                    hi_clean = cleaner.clean(hi_raw)
+                    if hi_clean is None:
+                        continue
+                    en_clean = strip_noise(normalize_unicode(tr.get("en", "")))
+                    record = {"hi": hi_clean, "en": en_clean}
                 else:  # instruct
+                    raw_text = extractor(obj)
+                    if raw_text is None:
+                        continue
+                    clean_text = cleaner.clean(raw_text)
+                    if clean_text is None:
+                        continue
                     parts = clean_text.split("[/INST]", 1)
                     instr = parts[0].replace("[INST]", "").strip()
                     out_text = parts[1].strip() if len(parts) > 1 else ""
+                    if not instr or not out_text:
+                        continue
                     record = {"instruction": instr, "output": out_text}
 
                 fout.write(json.dumps(record, ensure_ascii=False) + "\n")

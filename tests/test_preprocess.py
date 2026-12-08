@@ -9,6 +9,7 @@ Unit tests for Indic text preprocessing pipeline:
 
 from __future__ import annotations
 
+import json
 import sys
 import unicodedata
 from pathlib import Path
@@ -21,6 +22,7 @@ from preprocess import (
     QualityConfig,
     QualityFilter,
     _extract_instruct,
+    clean_corpus,
     indic_char_count,
     normalize_unicode,
     script_ratio,
@@ -129,3 +131,35 @@ def test_extract_instruct_schemas():
         ]
     }
     assert _extract_instruct(rec2) == "[INST] क्या हाल है? [/INST] सब ठीक है।"
+
+
+def test_cleaner_tracks_too_short_stats():
+    cleaner = IndicTextCleaner(QualityConfig(min_chars=15, min_hindi_chars=2))
+    assert cleaner.clean("छोटा") is None
+    stats = cleaner.stats()
+    assert stats["seen"] == 1
+    assert stats["too_short"] == 1
+    assert stats["passed"] == 0
+
+
+def test_clean_corpus_parallel_stats_and_dedup(tmp_path: Path):
+    in_file = tmp_path / "parallel.jsonl"
+    out_file = tmp_path / "parallel_clean.jsonl"
+    records = [
+        {"translation": {"hi": "भारत दक्षिण एशिया में स्थित एक विशाल देश है।", "en": "India is a large country in South Asia."}},
+        {"translation": {"hi": "भारत दक्षिण एशिया में स्थित एक विशाल देश है।", "en": "Duplicate Hindi line with variant English."}},
+        {"translation": {"hi": "छोटा", "en": "Short text."}},
+    ]
+    with open(in_file, "w", encoding="utf-8") as f:
+        for r in records:
+            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+    cleaner = IndicTextCleaner(QualityConfig(min_chars=15, min_hindi_chars=5), dedup=True)
+    summary = clean_corpus(str(in_file), str(out_file), schema="parallel", cleaner=cleaner)
+
+    assert summary["n_in"] == 3
+    assert summary["n_out"] == 1
+    assert cleaner.n_seen == 3
+    assert cleaner.n_passed == 1
+    assert cleaner.n_duplicate == 1
+    assert cleaner.n_too_short == 1
