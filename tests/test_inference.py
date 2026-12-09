@@ -114,3 +114,15 @@ def test_inference_engine_stop_sequence_trimmed_in_generate(tiny_model, mock_tok
     text, _ = engine.generate("जांच", config)
     assert "<|stop|>" not in text
     assert "अतिरिक्त " not in text
+
+
+def test_inference_engine_partial_token_stop_trimming(tiny_model, mock_tokenizer):
+    mock_tokenizer.decode.side_effect = ["नमस्ते ", "भारत<STOP>अतिरिक्त"]
+    engine = InferenceEngine(tiny_model, mock_tokenizer, device=torch.device("cpu"))
+    config = GenerationConfig(max_new_tokens=5, stop_sequences=["<STOP>"])
+
+    chunks = [tok for tok, _ in engine.generate_stream("जांच", config)]
+    combined = "".join(chunks)
+    assert combined == "नमस्ते भारत"
+    assert "<STOP>" not in combined
+    assert "अतिरिक्त" not in combined
