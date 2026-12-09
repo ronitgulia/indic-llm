@@ -101,6 +101,10 @@ class InferenceEngine:
         self.model.reset_kv_cache()
         prompt_len = tokens.shape[1]
 
+        # Track seen tokens accurately across steps and preserve SentencePiece spacing
+        is_real_spm = isinstance(self.tokenizer, spm.SentencePieceProcessor)
+        decoded_so_far = ""
+
         # ── Step 1: Prefill prompt in one shot ──────────────────────────────
         logits, _ = self.model(tokens, start_pos=0)
         curr_logits = logits[:, -1, :].clone()
@@ -113,14 +117,18 @@ class InferenceEngine:
             if prompt_len + step >= self.model.config.max_seq_len:
                 break
 
-            # Repetition penalty
+            # Vectorized repetition penalty over bounded valid vocab indices
             if cfg.repetition_penalty != 1.0 and (generated_ids or input_ids):
-                seen_tokens = set(generated_ids + input_ids)
-                for tid in seen_tokens:
-                    if curr_logits[0, tid] > 0:
-                        curr_logits[0, tid] /= cfg.repetition_penalty
-                    else:
-                        curr_logits[0, tid] *= cfg.repetition_penalty
+                vocab_size = curr_logits.shape[-1]
+                valid_seen = [tid for tid in set(generated_ids + input_ids) if 0 <= tid < vocab_size]
+                if valid_seen:
+                    idx_tensor = torch.tensor(valid_seen, dtype=torch.long, device=curr_logits.device)
+                    selected = curr_logits[0, idx_tensor]
+                    curr_logits[0, idx_tensor] = torch.where(
+                        selected > 0,
+                        selected / cfg.repetition_penalty,
+                        selected * cfg.repetition_penalty,
+                    )
 
             # Greedy vs sampling decoding
             if cfg.temperature <= 1e-5:
@@ -160,21 +168,35 @@ class InferenceEngine:
             generated_ids.append(next_token_id)
             tokens_generated += 1
 
-            # Decode single token
-            token_str = self.tokenizer.decode([next_token_id])
-            accumulated_text += token_str
+            # Decode incrementally without losing SentencePiece leading whitespace
+            if is_real_spm:
+                full_decoded = self.tokenizer.decode(generated_ids)
+                token_str = full_decoded[len(decoded_so_far):]
+                decoded_so_far = full_decoded
+            else:
+                token_str = self.tokenizer.decode([next_token_id])
+                decoded_so_far += token_str
 
-            # Stop sequence check
-            hit_stop = False
+            new_acc = accumulated_text + token_str
+
+            # Stop sequence check with exact earliest-prefix trimming
+            earliest_stop_idx: Optional[int] = None
             for stop in cfg.stop_sequences:
-                if stop and stop in accumulated_text:
-                    hit_stop = True
-                    break
-            if hit_stop:
-                break
+                if stop:
+                    pos = new_acc.find(stop)
+                    if pos != -1 and (earliest_stop_idx is None or pos < earliest_stop_idx):
+                        earliest_stop_idx = pos
 
             elapsed = max(time.time() - t_start, 1e-6)
             tok_per_sec = tokens_generated / elapsed
+
+            if earliest_stop_idx is not None:
+                remaining_prefix = new_acc[:earliest_stop_idx][len(accumulated_text):]
+                if remaining_prefix:
+                    yield remaining_prefix, tok_per_sec
+                break
+
+            accumulated_text = new_acc
             yield token_str, tok_per_sec
 
             # Advance KV-cache by feeding ONLY the newly sampled token
