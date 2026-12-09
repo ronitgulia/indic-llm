@@ -41,9 +41,11 @@ except ImportError:
 
 from batching import DynamicBatchQueue
 from chat import load_model
+from constrained import JSONConstrainedDecoder, enforce_json_format
 from engine import GenerationConfig, InferenceEngine
 from health import GLOBAL_HEALTH
 from rate_limiter import APIKeyAuthenticator, RateLimitResult, TokenBucketRateLimiter
+from safety_middleware import SafetyMiddleware
 
 from metrics import GLOBAL_METRICS
 
@@ -59,6 +61,7 @@ GLOBAL_MODEL_NAME: str = "indic-llm-base"
 GLOBAL_AUTH = APIKeyAuthenticator()
 GLOBAL_RATE_LIMITER = TokenBucketRateLimiter(requests_per_minute=120.0, burst=20.0)
 GLOBAL_BATCH_QUEUE: Optional[DynamicBatchQueue] = None
+GLOBAL_SAFETY: Optional[SafetyMiddleware] = None
 SHUTDOWN_EVENT = threading.Event()
 MAX_REQUEST_BODY_BYTES: int = 1_048_576  # 1 MiB guard against oversized payloads
 
@@ -286,6 +289,13 @@ class LLMRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if GLOBAL_SAFETY is not None and GLOBAL_SAFETY.enabled:
+            verdict = GLOBAL_SAFETY.inspect_messages(messages)
+            if not verdict.allowed:
+                self._respond_json(HTTPStatus.BAD_REQUEST, verdict.to_error_payload())
+                return
+            messages = verdict.sanitized_messages
+
         # Format full multi-turn conversation history preserving prior turns
         prompt = format_chat_messages(messages)
         if not prompt.strip():
@@ -293,6 +303,8 @@ class LLMRequestHandler(BaseHTTPRequestHandler):
                 HTTPStatus.BAD_REQUEST, {"error": "At least one user message is required in 'messages'"}
             )
             return
+
+        is_json_mode, prompt = enforce_json_format(payload, prompt)
         config = self._extract_gen_config(payload)
         req_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
         created = int(time.time())
@@ -309,6 +321,15 @@ class LLMRequestHandler(BaseHTTPRequestHandler):
                     text, _ = GLOBAL_BATCH_QUEUE.submit(prompt, config)
                 else:
                     text, _ = GLOBAL_ENGINE.generate(prompt, config)
+
+                content = text.strip()
+                if is_json_mode:
+                    content = JSONConstrainedDecoder.clean_or_repair_json(content)
+                elif GLOBAL_SAFETY is not None and GLOBAL_SAFETY.enabled:
+                    content = GLOBAL_SAFETY.sanitize_output(content).sanitized_text
+
+                prompt_toks = len(prompt.split())
+                comp_toks = len(content.split())
                 resp = {
                     "id": req_id,
                     "object": "chat.completion",
@@ -317,13 +338,18 @@ class LLMRequestHandler(BaseHTTPRequestHandler):
                     "choices": [
                         {
                             "index": 0,
-                            "message": {"role": "assistant", "content": text.strip()},
+                            "message": {"role": "assistant", "content": content},
                             "finish_reason": "stop",
                         }
                     ],
+                    "usage": {
+                        "prompt_tokens": prompt_toks,
+                        "completion_tokens": comp_toks,
+                        "total_tokens": prompt_toks + comp_toks,
+                    },
                 }
                 GLOBAL_METRICS.tokens_generated_total.inc(
-                    float(len(text.split())), {"model": GLOBAL_MODEL_NAME}
+                    float(comp_toks), {"model": GLOBAL_MODEL_NAME}
                 )
                 self._respond_json(HTTPStatus.OK, resp, req_id=req_id)
             elapsed = time.time() - start_time
@@ -397,11 +423,17 @@ class LLMRequestHandler(BaseHTTPRequestHandler):
 
     def _handle_text_completions(self, payload: Dict[str, Any]) -> None:
         prompt = payload.get("prompt", "")
-        if not prompt:
+        if not prompt or not isinstance(prompt, str):
             self._respond_json(
                 HTTPStatus.BAD_REQUEST, {"error": "Missing 'prompt' string in request"}
             )
             return
+
+        if GLOBAL_SAFETY is not None and GLOBAL_SAFETY.enabled:
+            allowed, prompt, err_payload = GLOBAL_SAFETY.inspect_prompt(prompt)
+            if not allowed and err_payload is not None:
+                self._respond_json(HTTPStatus.BAD_REQUEST, err_payload)
+                return
 
         config = self._extract_gen_config(payload)
         req_id = f"cmpl-{uuid.uuid4().hex[:12]}"
@@ -415,6 +447,8 @@ class LLMRequestHandler(BaseHTTPRequestHandler):
                 text, _ = GLOBAL_BATCH_QUEUE.submit(prompt, config)
             else:
                 text, _ = GLOBAL_ENGINE.generate(prompt, config)
+            if GLOBAL_SAFETY is not None and GLOBAL_SAFETY.enabled:
+                text = GLOBAL_SAFETY.sanitize_output(text).sanitized_text
             resp = {
                 "id": req_id,
                 "object": "text_completion",
@@ -454,9 +488,14 @@ def run_server(
     device: str = "auto",
     api_keys: Optional[List[str]] = None,
     rate_limit_rpm: float = 120.0,
+    enable_safety: bool = False,
 ) -> None:
     """Start the HTTP server on specified host and port."""
-    global GLOBAL_ENGINE, GLOBAL_MODEL_NAME, GLOBAL_AUTH, GLOBAL_RATE_LIMITER, GLOBAL_BATCH_QUEUE
+    global GLOBAL_ENGINE, GLOBAL_MODEL_NAME, GLOBAL_AUTH, GLOBAL_RATE_LIMITER, GLOBAL_BATCH_QUEUE, GLOBAL_SAFETY
+
+    if enable_safety:
+        GLOBAL_SAFETY = SafetyMiddleware(enabled=True)
+        log.info("Safety guardrails middleware enabled (PII masking & injection detection)")
 
     if api_keys:
         for k in api_keys:
@@ -559,6 +598,11 @@ def parse_args() -> argparse.Namespace:
         default=120.0,
         help="Rate limit in requests per minute (default: 120.0)",
     )
+    parser.add_argument(
+        "--enable-safety",
+        action="store_true",
+        help="Enable safety guardrails (PII redaction & prompt injection filtering)",
+    )
     return parser.parse_args()
 
 
@@ -572,4 +616,5 @@ if __name__ == "__main__":
         device=args.device,
         api_keys=args.api_key,
         rate_limit_rpm=args.rate_limit,
+        enable_safety=args.enable_safety,
     )
