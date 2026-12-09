@@ -25,6 +25,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 
 import sentencepiece as spm
 import torch
@@ -39,7 +40,7 @@ except ImportError:
     from src.model import IndicLLM, ModelConfig  # type: ignore[no-redef]
 
 from batching import DynamicBatchQueue
-from chat import format_instruct_prompt, load_model
+from chat import load_model
 from engine import GenerationConfig, InferenceEngine
 from health import GLOBAL_HEALTH
 from rate_limiter import APIKeyAuthenticator, RateLimitResult, TokenBucketRateLimiter
@@ -59,6 +60,7 @@ GLOBAL_AUTH = APIKeyAuthenticator()
 GLOBAL_RATE_LIMITER = TokenBucketRateLimiter(requests_per_minute=120.0, burst=20.0)
 GLOBAL_BATCH_QUEUE: Optional[DynamicBatchQueue] = None
 SHUTDOWN_EVENT = threading.Event()
+MAX_REQUEST_BODY_BYTES: int = 1_048_576  # 1 MiB guard against oversized payloads
 
 
 def format_chat_messages(messages: List[Dict[str, str]]) -> str:
@@ -157,7 +159,8 @@ class LLMRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self) -> None:
-        if self.path in ("/health", "/health/live"):
+        path = urlparse(self.path).path
+        if path in ("/health", "/health/live"):
             self._respond_json(HTTPStatus.OK, GLOBAL_HEALTH.check_liveness())
             return
 
@@ -168,12 +171,12 @@ class LLMRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
-        if self.path == "/health/ready":
+        if path == "/health/ready":
             is_ready, details = GLOBAL_HEALTH.check_readiness(GLOBAL_ENGINE, GLOBAL_MODEL_NAME)
             status = HTTPStatus.OK if is_ready else HTTPStatus.SERVICE_UNAVAILABLE
             self._respond_json(status, details)
             return
-        elif self.path == "/metrics":
+        elif path == "/metrics":
             output = GLOBAL_METRICS.render_prometheus().encode("utf-8")
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
@@ -186,7 +189,7 @@ class LLMRequestHandler(BaseHTTPRequestHandler):
         if not self._check_auth() or not self._check_rate_limit():
             return
 
-        if self.path in ("/v1/models", "/models"):
+        if path in ("/v1/models", "/models"):
             self._respond_json(
                 HTTPStatus.OK,
                 {
@@ -222,25 +225,45 @@ class LLMRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
-        content_length = int(self.headers.get("Content-Length", 0))
-        if content_length == 0:
+        raw_len = self.headers.get("Content-Length", "0")
+        try:
+            content_length = int(raw_len)
+        except ValueError:
+            self._respond_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid Content-Length header"})
+            return
+
+        if content_length <= 0:
             self._respond_json(
                 HTTPStatus.BAD_REQUEST, {"error": "Empty request body"}
             )
             return
 
-        body = self.rfile.read(content_length).decode("utf-8")
-        try:
-            payload: Dict[str, Any] = json.loads(body)
-        except json.JSONDecodeError:
+        if content_length > MAX_REQUEST_BODY_BYTES:
             self._respond_json(
-                HTTPStatus.BAD_REQUEST, {"error": "Malformed JSON payload"}
+                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                {"error": f"Request body exceeds {MAX_REQUEST_BODY_BYTES} byte limit"},
             )
             return
 
-        if self.path == "/v1/chat/completions":
+        try:
+            body = self.rfile.read(content_length).decode("utf-8")
+            payload = json.loads(body)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self._respond_json(
+                HTTPStatus.BAD_REQUEST, {"error": "Malformed JSON or non-UTF-8 payload"}
+            )
+            return
+
+        if not isinstance(payload, dict):
+            self._respond_json(
+                HTTPStatus.BAD_REQUEST, {"error": "Request JSON body must be an object"}
+            )
+            return
+
+        path = urlparse(self.path).path
+        if path == "/v1/chat/completions":
             self._handle_chat_completions(payload)
-        elif self.path == "/v1/completions":
+        elif path == "/v1/completions":
             self._handle_text_completions(payload)
         else:
             self._respond_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found"})
@@ -256,25 +279,20 @@ class LLMRequestHandler(BaseHTTPRequestHandler):
         )
 
     def _handle_chat_completions(self, payload: Dict[str, Any]) -> None:
-        messages: List[Dict[str, str]] = payload.get("messages", [])
-        if not messages:
+        messages = payload.get("messages", [])
+        if not isinstance(messages, list) or not messages or not all(isinstance(m, dict) for m in messages):
             self._respond_json(
-                HTTPStatus.BAD_REQUEST, {"error": "Missing 'messages' list in request"}
+                HTTPStatus.BAD_REQUEST, {"error": "Missing or invalid 'messages' list in request"}
             )
             return
 
-        # Build prompt from messages
-        system_prompt = None
-        user_content = ""
-        for m in messages:
-            role = m.get("role", "")
-            content = m.get("content", "")
-            if role == "system":
-                system_prompt = content
-            elif role == "user":
-                user_content = content
-
-        prompt = format_instruct_prompt(user_content, system_prompt)
+        # Format full multi-turn conversation history preserving prior turns
+        prompt = format_chat_messages(messages)
+        if not prompt.strip():
+            self._respond_json(
+                HTTPStatus.BAD_REQUEST, {"error": "At least one user message is required in 'messages'"}
+            )
+            return
         config = self._extract_gen_config(payload)
         req_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
         created = int(time.time())
