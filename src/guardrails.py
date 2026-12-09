@@ -65,6 +65,9 @@ VERHOEFF_P = [
 
 
 def validate_verhoeff(num_str: str) -> bool:
+    """Validate a numeric string against the Verhoeff checksum algorithm."""
+    if not num_str or not num_str.isdigit():
+        return False
     c = 0
     for i, digit in enumerate(reversed(num_str)):
         c = VERHOEFF_D[c][VERHOEFF_P[i % 8][int(digit)]]
@@ -94,38 +97,58 @@ class ToxicityClassifier:
 class PIIMasker:
     """Identifies and redacts sensitive Indian personal identifying information."""
 
-    AADHAAR_REGEX = re.compile(r"\b[2-9]\d{3}[\s\-]?\d{4}[\s\-]?\d{4}\b")
+    AADHAAR_REGEX = re.compile(r"(?<!\d)[2-9]\d{3}[\s\-]?\d{4}[\s\-]?\d{4}(?!\d)")
     PAN_REGEX = re.compile(r"\b[A-Z]{5}[0-9]{4}[A-Z]\b")
-    PHONE_REGEX = re.compile(r"(?:\+91[\-\s]?)?[6-9]\d{9}\b")
-    EMAIL_REGEX = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b")
+    PHONE_REGEX = re.compile(r"(?<!\d)(?:\+91[\-\s]?)?[6-9]\d{9}(?!\d)")
+    EMAIL_REGEX = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+
+    def __init__(self, validate_aadhaar_checksum: bool = True):
+        self.validate_aadhaar_checksum = validate_aadhaar_checksum
+
+    @staticmethod
+    def _overlaps(start: int, end: int, spans: List[Tuple[int, int]]) -> bool:
+        return any(not (end <= s or start >= e) for s, e in spans)
 
     def mask(self, text: str) -> Tuple[str, List[PIIMatch]]:
         matches: List[PIIMatch] = []
-        masked_text = text
+        occupied_spans: List[Tuple[int, int]] = []
 
-        for m in self.AADHAAR_REGEX.finditer(text):
-            val = m.group(0)
-            digits = re.sub(r"\D", "", val)
-            if len(digits) == 12:
-                matches.append(PIIMatch(PIIType.AADHAAR, val, m.start(), m.end(), "[आधार संख्या]"))
-                masked_text = masked_text.replace(val, "[आधार संख्या]")
+        # Ordered from most-structured/longest patterns first to prevent partial overlap
+        patterns = [
+            (PIIType.AADHAAR, self.AADHAAR_REGEX, "[आधार संख्या]"),
+            (PIIType.EMAIL, self.EMAIL_REGEX, "[ईमेल]"),
+            (PIIType.PAN, self.PAN_REGEX, "[पैन कार्ड]"),
+            (PIIType.PHONE, self.PHONE_REGEX, "[फोन नंबर]"),
+        ]
 
-        for m in self.PAN_REGEX.finditer(text):
-            val = m.group(0)
-            matches.append(PIIMatch(PIIType.PAN, val, m.start(), m.end(), "[पैन कार्ड]"))
-            masked_text = masked_text.replace(val, "[पैन कार्ड]")
+        for pii_type, regex, replacement in patterns:
+            for m in regex.finditer(text):
+                start, end = m.start(), m.end()
+                if self._overlaps(start, end, occupied_spans):
+                    continue
+                val = m.group(0)
+                if pii_type == PIIType.AADHAAR:
+                    digits = re.sub(r"\D", "", val)
+                    if len(digits) != 12:
+                        continue
+                    if self.validate_aadhaar_checksum and not validate_verhoeff(digits):
+                        continue
+                occupied_spans.append((start, end))
+                matches.append(PIIMatch(pii_type, val, start, end, replacement))
 
-        for m in self.PHONE_REGEX.finditer(text):
-            val = m.group(0)
-            matches.append(PIIMatch(PIIType.PHONE, val, m.start(), m.end(), "[फोन नंबर]"))
-            masked_text = masked_text.replace(val, "[फोन नंबर]")
+        if not matches:
+            return text, []
 
-        for m in self.EMAIL_REGEX.finditer(text):
-            val = m.group(0)
-            matches.append(PIIMatch(PIIType.EMAIL, val, m.start(), m.end(), "[ईमेल]"))
-            masked_text = masked_text.replace(val, "[ईमेल]")
+        matches.sort(key=lambda item: item.start)
+        parts: List[str] = []
+        cursor = 0
+        for match in matches:
+            parts.append(text[cursor : match.start])
+            parts.append(match.masked_value)
+            cursor = match.end
+        parts.append(text[cursor:])
 
-        return masked_text, matches
+        return "".join(parts), matches
 
 
 class PromptInjectionDetector:
