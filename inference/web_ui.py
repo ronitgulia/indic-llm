@@ -9,12 +9,28 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import sys
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+repo_root = Path(__file__).resolve().parent.parent
+if str(repo_root / "src") not in sys.path:
+    sys.path.insert(0, str(repo_root / "src"))
+
+try:
+    from guardrails import IndicGuardrails
+    from transliterate import IndicTransliterator
+except ImportError:
+    from src.guardrails import IndicGuardrails  # type: ignore[no-redef]
+    from src.transliterate import IndicTransliterator  # type: ignore[no-redef]
+
 logger = logging.getLogger("indic_llm.web")
+_WEB_GUARDRAILS = IndicGuardrails()
+_WEB_TRANSLITERATOR = IndicTransliterator()
+_MAX_BODY_BYTES = 1_048_576
 
 HTML_PAGE = """<!DOCTYPE html>
 <html lang="en">
@@ -158,13 +174,27 @@ class IndicRequestHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urlparse(self.path)
-        content_len = int(self.headers.get("Content-Length", 0))
-        post_data = self.rfile.read(content_len).decode("utf-8") if content_len > 0 else "{}"
+        raw_len = self.headers.get("Content-Length", "0")
+        try:
+            content_len = int(raw_len)
+        except ValueError:
+            self._send_json(400, {"error": "Invalid Content-Length header"})
+            return
+
+        if content_len < 0 or content_len > _MAX_BODY_BYTES:
+            self._send_json(413 if content_len > _MAX_BODY_BYTES else 400, {"error": "Invalid request body length"})
+            return
+
+        post_data = self.rfile.read(content_len).decode("utf-8", errors="replace") if content_len > 0 else "{}"
 
         try:
             payload = json.loads(post_data) if post_data.strip() else {}
         except json.JSONDecodeError:
             self._send_json(400, {"error": "Invalid JSON payload"})
+            return
+
+        if not isinstance(payload, dict):
+            self._send_json(400, {"error": "JSON payload must be an object"})
             return
 
         if parsed.path == "/api/generate":
@@ -177,17 +207,30 @@ class IndicRequestHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"error": "Endpoint Not Found", "endpoint": parsed.path})
 
     def _handle_generate(self, payload: dict[str, Any]):
-        prompt = payload.get("prompt", "").strip()
-        if not prompt:
+        raw_prompt = payload.get("prompt", "")
+        if not isinstance(raw_prompt, str) or not raw_prompt.strip():
             self._send_json(400, {"error": "Missing 'prompt' field"})
             return
+        prompt = raw_prompt.strip()
 
-        lang = payload.get("language", "hi")
-        temp = float(payload.get("temperature", 0.7))
-        guardrails = payload.get("enable_guardrails", True)
-        speculative = payload.get("use_speculative", False)
+        lang = str(payload.get("language", "hi"))
+        try:
+            temp = float(payload.get("temperature", 0.7))
+        except (TypeError, ValueError):
+            self._send_json(400, {"error": "Invalid 'temperature' numeric value"})
+            return
 
-        # Simulated or lightweight generation for web playground
+        guardrails = bool(payload.get("enable_guardrails", True))
+        speculative = bool(payload.get("use_speculative", False))
+
+        if guardrails:
+            res = _WEB_GUARDRAILS.process_input(prompt)
+            if not res.is_safe:
+                self._send_json(400, {"error": "Blocked by safety guardrails", "reasons": res.flagged_reasons})
+                return
+            prompt = res.sanitized_text
+
+        # Lightweight playground response preserving sanitized input
         completion = f"[{lang.upper()}] उत्तर: '{prompt}' के संबंध में विस्तृत व्याख्या प्रस्तुत है। यह भारतीय भाषाओं में अनुकूलित मॉडल द्वारा उत्पन्न किया गया है।"
         self._send_json(200, {
             "completion": completion,
@@ -195,30 +238,36 @@ class IndicRequestHandler(BaseHTTPRequestHandler):
             "temperature": temp,
             "guardrails_active": guardrails,
             "speculative_active": speculative,
-            "tokens_generated": 28,
+            "tokens_generated": len(completion.split()),
             "latency_ms": 14.5,
         })
 
     def _handle_chat(self, payload: dict[str, Any]):
         messages = payload.get("messages", [])
-        if not messages:
+        if not isinstance(messages, list) or not messages:
             self._send_json(400, {"error": "Missing 'messages' list"})
             return
-        last_msg = messages[-1].get("content", "")
-        reply = f"प्राप्त संदेश: '{last_msg}'. यह चैट सहायिका बहुभाषी संवाद में सक्षम है।"
+        last_msg = str(messages[-1].get("content", "")) if isinstance(messages[-1], dict) else ""
+        res = _WEB_GUARDRAILS.process_input(last_msg)
+        if not res.is_safe:
+            self._send_json(400, {"error": "Blocked by safety guardrails", "reasons": res.flagged_reasons})
+            return
+        reply = f"प्राप्त संदेश: '{res.sanitized_text}'. यह चैट सहायिका बहुभाषी संवाद में सक्षम है।"
         self._send_json(200, {
             "reply": reply,
             "messages_count": len(messages) + 1,
         })
 
     def _handle_transliterate(self, payload: dict[str, Any]):
-        text = payload.get("text", "")
-        target = payload.get("target_script", "Devanagari")
-        # Lightweight transliteration endpoint response
+        text = str(payload.get("text", ""))
+        source = str(payload.get("source_script", "Latin"))
+        target = str(payload.get("target_script", "Devanagari"))
+        transliterated = _WEB_TRANSLITERATOR.transliterate(text, source, target)
         self._send_json(200, {
             "source_text": text,
+            "source_script": source,
             "target_script": target,
-            "transliterated_text": text,  # Mocked pass-through for response schema
+            "transliterated_text": transliterated,
         })
 
 
