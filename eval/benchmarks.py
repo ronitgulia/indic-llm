@@ -55,16 +55,25 @@ def compute_bleu(
     Dictionary with keys: ``bleu``, ``brevity_penalty``, ``precisions``
     (list of per-order modified precisions), ``ref_len``, ``hyp_len``.
     """
+    if max_order < 1:
+        raise ValueError(f"max_order must be >= 1, got {max_order}")
+    if len(references) != len(hypotheses):
+        raise ValueError(
+            f"Length mismatch: {len(references)} references vs {len(hypotheses)} hypotheses"
+        )
+
     matches_by_order = [0] * max_order
     possible_by_order = [0] * max_order
     ref_length = 0
     hyp_length = 0
+    max_hyp_sent_len = 0
 
     for ref_str, hyp_str in zip(references, hypotheses):
         ref_tokens = ref_str.split()
         hyp_tokens = hyp_str.split()
         ref_length += len(ref_tokens)
         hyp_length += len(hyp_tokens)
+        max_hyp_sent_len = max(max_hyp_sent_len, len(hyp_tokens))
 
         for n in range(1, max_order + 1):
             ref_ngrams = _count_ngrams(ref_tokens, n)
@@ -76,8 +85,8 @@ def compute_bleu(
 
             possible_by_order[n - 1] += max(0, len(hyp_tokens) - n + 1)
 
-    # Effective maximum n-gram order based on generated hypothesis length
-    eff_order = max(1, min(max_order, hyp_length)) if hyp_length > 0 else max_order
+    # Effective maximum n-gram order bounded by longest generated sentence
+    eff_order = max(1, min(max_order, max_hyp_sent_len)) if max_hyp_sent_len > 0 else max_order
 
     # Modified precisions per order
     precisions: List[float] = []
@@ -150,6 +159,15 @@ def compute_chrf(
     -------
     Dictionary with keys: ``chrf``, ``avg_precision``, ``avg_recall``.
     """
+    if max_order < 1:
+        raise ValueError(f"max_order must be >= 1, got {max_order}")
+    if beta <= 0:
+        raise ValueError(f"beta must be > 0, got {beta}")
+    if len(references) != len(hypotheses):
+        raise ValueError(
+            f"Length mismatch: {len(references)} references vs {len(hypotheses)} hypotheses"
+        )
+
     total_precision = 0.0
     total_recall = 0.0
     n_orders = 0
@@ -169,6 +187,9 @@ def compute_chrf(
 
             total_hyp_ngrams += sum(hyp_ngrams.values())
             total_ref_ngrams += sum(ref_ngrams.values())
+
+        if total_hyp_ngrams == 0 and total_ref_ngrams == 0:
+            continue
 
         precision_n = total_matches / max(1, total_hyp_ngrams)
         recall_n = total_matches / max(1, total_ref_ngrams)
@@ -216,6 +237,10 @@ def token_accuracy(
     -------
     Dictionary with keys: ``accuracy``, ``correct``, ``total``.
     """
+    if len(references) != len(predictions):
+        raise ValueError(
+            f"Length mismatch: {len(references)} reference sequences vs {len(predictions)} prediction sequences"
+        )
     correct = 0
     total = 0
 
