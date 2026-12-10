@@ -32,30 +32,50 @@ def inspect_fields(
     -------
     List of parsed sample dictionaries.
     """
+    if limit <= 0:
+        raise ValueError(f"limit must be >= 1, got {limit}")
+
     if not os.path.exists(file_path):
         print(f"Error: dataset file not found: {file_path}", file=sys.stderr)
         return []
 
     samples: List[dict[str, Any]] = []
+    malformed_lines = 0
+    seen_keys: dict[str, int] = {}
+
     with open(file_path, "r", encoding="utf-8") as f:
-        for i, line in enumerate(f):
-            line = line.strip()
+        for line_no, raw_line in enumerate(f, start=1):
+            line = raw_line.strip()
             if not line:
                 continue
             try:
                 sample = json.loads(line)
+                if not isinstance(sample, dict):
+                    malformed_lines += 1
+                    print(f"Line {line_no}: Expected JSON object, got {type(sample).__name__}")
+                    continue
+
                 samples.append(sample)
-                print(f"Sample {i+1}: {list(sample.keys())}")
-                print(json.dumps(sample, ensure_ascii=False, indent=2)[:truncate_chars])
+                for key in sample.keys():
+                    seen_keys[key] = seen_keys.get(key, 0) + 1
+
+                formatted = json.dumps(sample, ensure_ascii=False, indent=2)
+                if len(formatted) > truncate_chars:
+                    formatted = formatted[:truncate_chars] + "..."
+                print(f"Sample {len(samples)} (line {line_no}): {list(sample.keys())}")
+                print(formatted)
                 print("---")
             except Exception as e:
-                print(f"Sample {i+1}: Failed to decode JSON ({e})")
+                malformed_lines += 1
+                print(f"Line {line_no}: Failed to decode JSON ({e})")
 
             if len(samples) >= limit:
                 break
 
     if not samples:
-        print(f"Warning: no valid JSONL records found in {file_path}")
+        print(f"Warning: no valid JSONL records found in {file_path}", file=sys.stderr)
+    else:
+        print(f"Schema summary ({len(samples)} inspected, {malformed_lines} malformed): {seen_keys}")
 
     return samples
 
@@ -72,8 +92,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--truncate", type=int, default=300, help="Max characters to preview")
     args = parser.parse_args(argv)
 
+    if args.limit <= 0:
+        print(f"Error: --limit must be positive, got {args.limit}", file=sys.stderr)
+        return 1
+
     results = inspect_fields(args.input, limit=args.limit, truncate_chars=args.truncate)
-    return 0 if results or not os.path.exists(args.input) else 1
+    return 0 if results else 1
 
 
 if __name__ == "__main__":
