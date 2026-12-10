@@ -10,6 +10,8 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import pytest
+
 # Ensure eval/ is importable
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "eval"))
 
@@ -116,3 +118,35 @@ def test_token_accuracy_all_match():
     assert result["accuracy"] == 1.0
     assert result["correct"] == 3
     assert result["total"] == 3
+
+
+def test_bleu_multi_short_sentences_and_validation():
+    # Multiple 1-word sentences sum to hyp_len=4, but max sentence len is 1
+    refs = ["हाँ", "नहीं", "ठीक", "अच्छा"]
+    hyps = ["हाँ", "नहीं", "ठीक", "अच्छा"]
+    result = compute_bleu(refs, hyps)
+    assert result["bleu"] == 1.0
+    assert len(result["precisions"]) == 1
+
+    with pytest.raises(ValueError, match="Length mismatch"):
+        compute_bleu(["एक"], ["एक", "दो"])
+
+    with pytest.raises(ValueError, match="max_order"):
+        compute_bleu(["एक"], ["एक"], max_order=0)
+
+
+def test_chrf_short_strings_and_validation():
+    # Single-char strings should score 1.0 rather than diluting over higher n-gram orders
+    result = compute_chrf(["अ"], ["अ"])
+    assert result["chrf"] == 1.0
+
+    with pytest.raises(ValueError, match="Length mismatch"):
+        compute_chrf(["अ"], [])
+
+    with pytest.raises(ValueError, match="beta"):
+        compute_chrf(["अ"], ["अ"], beta=0.0)
+
+
+def test_token_accuracy_mismatch_raises():
+    with pytest.raises(ValueError, match="Length mismatch"):
+        token_accuracy([[1, 2]], [[1, 2], [3, 4]])

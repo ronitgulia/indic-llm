@@ -6,6 +6,8 @@ import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "data"))
 
 from download_datasets import download_hindi_data, download_indic_instruct, download_sangraha, main
@@ -54,6 +56,13 @@ def test_download_sangraha(mock_load, tmp_path: Path):
 
 @patch("download_datasets.download_hindi_data")
 def test_download_cli(mock_download_hindi, tmp_path: Path):
-    main(["--dataset", "hindi", "--save_dir", str(tmp_path)])
+    ret = main(["--dataset", "hindi", "--save_dir", str(tmp_path)])
+    assert ret == 0
     mock_download_hindi.assert_called_once_with(str(tmp_path))
+
+
+def test_download_sangraha_invalid_limit(tmp_path: Path):
+    with pytest.raises(ValueError, match="max_samples"):
+        download_sangraha(save_dir=str(tmp_path), max_samples=0)
+    assert main(["--dataset", "sangraha", "--limit", "0"]) == 1
 

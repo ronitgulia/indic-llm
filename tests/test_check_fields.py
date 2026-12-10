@@ -40,3 +40,20 @@ def test_inspect_fields_cli(tmp_path: Path):
     ret = main(["--input", str(data_file), "--limit", "1"])
     assert ret == 0
 
+
+def test_inspect_fields_missing_file_returns_nonzero(tmp_path: Path):
+    missing = tmp_path / "does_not_exist.jsonl"
+    ret = main(["--input", str(missing), "--limit", "2"])
+    assert ret == 1
+
+
+def test_inspect_fields_handles_malformed_and_blank_lines(tmp_path: Path):
+    data_file = tmp_path / "mixed.jsonl"
+    data_file.write_text(
+        "\n" + "{not valid json\n" + json.dumps({"instruction": "प्रश्न", "output": "उत्तर"}, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    samples = inspect_fields(str(data_file), limit=5)
+    assert len(samples) == 1
+    assert samples[0]["instruction"] == "प्रश्न"
+
