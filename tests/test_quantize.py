@@ -57,3 +57,33 @@ def test_quantize_model_weights():
 
     quantize_model_weights(model, bits=8)
     assert isinstance(model.layers[0].attn.wq, WeightOnlyInt8Linear)
+
+
+def test_weight_only_int4_odd_in_features():
+    torch.manual_seed(42)
+    linear = nn.Linear(15, 12, bias=True)
+    q4 = WeightOnlyInt4Linear.from_float(linear)
+
+    assert q4.packed_weight.shape == (12, 8)
+    x = torch.randn(3, 15)
+    out_fp = linear(x)
+    out_q4 = q4(x)
+
+    assert out_q4.shape == (3, 12)
+    sim = torch.cosine_similarity(out_fp.flatten(), out_q4.flatten(), dim=0)
+    assert sim.item() > 0.92
+
+
+def test_quantized_layers_mixed_precision():
+    linear = nn.Linear(16, 8, bias=True)
+    q8 = WeightOnlyInt8Linear.from_float(linear)
+    q4 = WeightOnlyInt4Linear.from_float(linear)
+
+    for dtype in (torch.float16, torch.bfloat16):
+        x = torch.randn(2, 16, dtype=dtype)
+        out8 = q8(x)
+        out4 = q4(x)
+        assert out8.dtype == dtype
+        assert out4.dtype == dtype
+        assert out8.shape == (2, 8)
+        assert out4.shape == (2, 8)
