@@ -33,6 +33,8 @@ log = logging.getLogger("quantize")
 class WeightOnlyInt8Linear(nn.Module):
     def __init__(self, in_features: int, out_features: int, bias: bool = False):
         super().__init__()
+        if in_features <= 0 or out_features <= 0:
+            raise ValueError(f"Linear dimensions must be positive, got ({in_features}, {out_features})")
         self.in_features = in_features
         self.out_features = out_features
         self.register_buffer("qweight", torch.zeros((out_features, in_features), dtype=torch.int8))
@@ -58,13 +60,16 @@ class WeightOnlyInt8Linear(nn.Module):
         return layer
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        w_fp = self.qweight.float() * self.scale
-        return torch.nn.functional.linear(x, w_fp, self.bias)
+        w_fp = (self.qweight.float() * self.scale).to(dtype=x.dtype)
+        bias = self.bias.to(dtype=x.dtype) if self.bias is not None else None
+        return torch.nn.functional.linear(x, w_fp, bias)
 
 
 class WeightOnlyInt4Linear(nn.Module):
     def __init__(self, in_features: int, out_features: int, bias: bool = False):
         super().__init__()
+        if in_features <= 0 or out_features <= 0:
+            raise ValueError(f"Linear dimensions must be positive, got ({in_features}, {out_features})")
         self.in_features = in_features
         self.out_features = out_features
         packed_in = math.ceil(in_features / 2)
@@ -86,7 +91,10 @@ class WeightOnlyInt4Linear(nn.Module):
             q_unsigned = (q_signed + 8).to(torch.uint8)
 
             even = q_unsigned[:, 0::2]
-            odd = q_unsigned[:, 1::2] if linear.in_features % 2 == 0 else torch.zeros_like(even)
+            odd = q_unsigned[:, 1::2]
+            if odd.shape[1] < even.shape[1]:
+                pad = torch.zeros((linear.out_features, 1), dtype=torch.uint8, device=odd.device)
+                odd = torch.cat([odd, pad], dim=1)
             packed = (even & 0x0F) | ((odd & 0x0F) << 4)
 
             layer.packed_weight.copy_(packed)
@@ -100,12 +108,15 @@ class WeightOnlyInt4Linear(nn.Module):
         odd = ((self.packed_weight >> 4) & 0x0F).to(torch.int8) - 8
 
         unpacked = torch.empty((self.out_features, self.in_features), dtype=torch.float32, device=x.device)
-        unpacked[:, 0::2] = even[:, : unpacked[:, 0::2].shape[1]].float()
-        if self.in_features % 2 == 0:
-            unpacked[:, 1::2] = odd.float()
+        n_even = unpacked[:, 0::2].shape[1]
+        n_odd = unpacked[:, 1::2].shape[1]
+        unpacked[:, 0::2] = even[:, :n_even].float()
+        if n_odd > 0:
+            unpacked[:, 1::2] = odd[:, :n_odd].float()
 
-        w_fp = unpacked * self.scale
-        return torch.nn.functional.linear(x, w_fp, self.bias)
+        w_fp = (unpacked * self.scale).to(dtype=x.dtype)
+        bias = self.bias.to(dtype=x.dtype) if self.bias is not None else None
+        return torch.nn.functional.linear(x, w_fp, bias)
 
 
 def quantize_model_weights(model: IndicLLM, bits: int = 8) -> IndicLLM:
