@@ -300,3 +300,35 @@ def test_indic_rag_engine_mmr_answer(dummy_rag_model: IndicLLM):
     assert isinstance(resp, RAGResponse)
     assert len(resp.retrieved_docs) == 2
 
+
+def test_bm25_multiscript_tokenization_and_topk_guard():
+    docs = [
+        IndicDocument(doc_id="bn_1", text="কলকাতা পশ্চিমবঙ্গের রাজধানী এবং সাংস্কৃতিক কেন্দ্র।"),
+        IndicDocument(doc_id="ta_1", text="சென்னை தமிழ்நாட்டின் தலைநகரம் ஆகும்."),
+        IndicDocument(doc_id="te_1", text="హైదరాబాద్ తెలంగాణ రాజధాని."),
+    ]
+    retriever = IndicBM25Retriever(docs)
+    # Full words with matras must survive tokenization intact
+    bn_tokens = retriever._default_tokenizer("পশ্চিমবঙ্গের রাজধানী")
+    assert "পশ্চিমবঙ্গের" in bn_tokens
+    assert "রাজধানী" in bn_tokens
+
+    assert retriever.retrieve("কলকাতা", top_k=1)[0].document.doc_id == "bn_1"
+    assert retriever.retrieve("சென்னை", top_k=1)[0].document.doc_id == "ta_1"
+    assert retriever.retrieve("హైదరాబాద్", top_k=0) == []
+
+
+def test_rag_engine_truncates_overlong_prompt(dummy_rag_model: IndicLLM):
+    tok = DummyTokenizer()
+    engine = IndicRAGEngine(
+        model=dummy_rag_model,
+        tokenizer=tok,  # type: ignore[arg-type]
+        device=torch.device("cpu"),
+    )
+    long_doc = " ".join(["भारत"] * 80)
+    engine.index_texts([long_doc])
+    resp = engine.answer("भारत", top_k=1, max_new_tokens=4)
+    assert isinstance(resp, RAGResponse)
+    assert len(resp.citations) == 1
+    assert resp.citations[0]["text_snippet"].endswith("...")
+
