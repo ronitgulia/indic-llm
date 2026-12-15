@@ -180,6 +180,13 @@ def compute_choice_logp(
     if not choice_tokens:
         return float("-inf")
 
+    max_ctx = model.config.max_seq_len
+    if len(prompt_tokens) + len(choice_tokens) > max_ctx:
+        avail_prompt = max(1, max_ctx - len(choice_tokens))
+        prompt_tokens = prompt_tokens[-avail_prompt:]
+        if len(prompt_tokens) + len(choice_tokens) > max_ctx:
+            choice_tokens = choice_tokens[: max(1, max_ctx - len(prompt_tokens))]
+
     full_tokens = prompt_tokens + choice_tokens
     t_prompt = len(prompt_tokens)
     t_choice = len(choice_tokens)
@@ -241,6 +248,8 @@ def evaluate_mcqa(
     category_stats: Dict[str, Dict[str, int]] = {}
 
     for sample in samples:
+        if not sample.options:
+            continue
         prompt = format_mcqa_prompt(sample, style=prompt_style)
         scores: List[float] = []
 
@@ -423,10 +432,10 @@ def _load_model_from_checkpoint(
     log.info("Loading checkpoint from %s", ckpt_path)
     ckpt = torch.load(ckpt_path, map_location=device)
 
-    raw_cfg = ckpt.get("config", {})
+    raw_cfg = ckpt.get("model_config") or ckpt.get("config") or {}
     model_cfg = ModelConfig(
         vocab_size=raw_cfg.get("vocab_size", 32000),
-        dim=raw_cfg.get("model_dim", 512),
+        dim=raw_cfg.get("model_dim", raw_cfg.get("dim", 512)),
         n_layers=raw_cfg.get("n_layers", 8),
         n_heads=raw_cfg.get("n_heads", 8),
         n_kv_heads=raw_cfg.get("n_kv_heads", 4),

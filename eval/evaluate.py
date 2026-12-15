@@ -68,10 +68,10 @@ def _load_model_from_checkpoint(
     log.info("Loading checkpoint: %s", ckpt_path)
     ckpt = torch.load(ckpt_path, map_location=device)
 
-    raw_cfg = ckpt.get("config", {})
+    raw_cfg = ckpt.get("model_config") or ckpt.get("config") or {}
     model_cfg = ModelConfig(
         vocab_size=raw_cfg.get("vocab_size", 32000),
-        dim=raw_cfg.get("model_dim", 512),
+        dim=raw_cfg.get("model_dim", raw_cfg.get("dim", 512)),
         n_layers=raw_cfg.get("n_layers", 8),
         n_heads=raw_cfg.get("n_heads", 8),
         n_kv_heads=raw_cfg.get("n_kv_heads", 4),
@@ -394,9 +394,15 @@ class GenerationQualityMetrics:
         samples: List[Dict] = []
 
         eos_id = self.tokenizer.eos_id()
+        bos_id = self.tokenizer.bos_id() if hasattr(self.tokenizer, "bos_id") else -1
+        max_ctx = self.model.config.max_seq_len
 
         for prompt in prompts:
             ids = self.tokenizer.encode(prompt, out_type=int)
+            if not ids:
+                ids = [bos_id if bos_id >= 0 else 0]
+            if len(ids) >= max_ctx:
+                ids = ids[-(max_ctx - 1) :] if max_ctx > 1 else ids[:1]
             input_tensor = torch.tensor([ids], dtype=torch.long, device=self.device)
 
             out = self.model.generate(
