@@ -62,20 +62,22 @@ def load_model(checkpoint_path: str, device: str = "auto") -> tuple[IndicLLM, Mo
     cprint(f"Loading checkpoint: {checkpoint_path}", Colors.DIM)
     ckpt = torch.load(checkpoint_path, map_location=device)
 
-    # Reconstruct ModelConfig from saved training config
-    saved_cfg = ckpt.get("model_config", {})
+    # Reconstruct ModelConfig from saved training/SFT/DPO checkpoint config
+    saved_cfg = ckpt.get("model_config") or ckpt.get("config") or {}
     model_cfg = ModelConfig(
         vocab_size  = saved_cfg.get("vocab_size", 32000),
-        dim         = saved_cfg.get("model_dim", 512),
+        dim         = saved_cfg.get("model_dim", saved_cfg.get("dim", 512)),
         n_layers    = saved_cfg.get("n_layers", 8),
         n_heads     = saved_cfg.get("n_heads", 8),
         n_kv_heads  = saved_cfg.get("n_kv_heads", 4),
         max_seq_len = saved_cfg.get("max_seq_len", 512),
         dropout     = 0.0,   # no dropout at inference
+        sliding_window = saved_cfg.get("sliding_window", None),
+        rope_scaling_factor = saved_cfg.get("rope_scaling_factor", 1.0),
     )
 
     model = IndicLLM(model_cfg).to(device)
-    model.load_state_dict(ckpt["model_state_dict"])
+    model.load_state_dict(ckpt["model_state_dict"], strict=False)
     model.eval()
 
     n_params = model.num_parameters(trainable_only=False)

@@ -245,8 +245,9 @@ def collate_fn(batch: List[torch.Tensor]) -> Tuple[torch.Tensor, torch.Tensor]:
 def get_lr(step: int, cfg: TrainConfig) -> float:
     """Cosine decay with linear warmup."""
     if step < cfg.warmup_steps:
-        return cfg.learning_rate * (step + 1) / cfg.warmup_steps
+        return cfg.learning_rate * (step + 1) / max(1, cfg.warmup_steps)
     progress = (step - cfg.warmup_steps) / max(1, cfg.max_steps - cfg.warmup_steps)
+    progress = min(max(progress, 0.0), 1.0)
     coeff = 0.5 * (1.0 + math.cos(math.pi * progress))
     return cfg.min_lr + coeff * (cfg.learning_rate - cfg.min_lr)
 

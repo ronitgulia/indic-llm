@@ -452,19 +452,29 @@ class SFTTrainer:
             seed=self.cfg.seed,
         )
 
-        n_val = max(1, int(len(dataset) * self.cfg.val_fraction))
-        n_train = len(dataset) - n_val
+        if len(dataset) == 0:
+            raise ValueError(f"No valid instruction samples loaded from {self.cfg.data_path}")
 
-        generator = torch.Generator().manual_seed(self.cfg.seed)
-        train_ds, val_ds = random_split(
-            dataset, [n_train, n_val], generator=generator
-        )
+        if len(dataset) == 1:
+            train_ds = dataset
+            val_ds = dataset
+        else:
+            n_val = max(1, int(len(dataset) * self.cfg.val_fraction))
+            if n_val >= len(dataset):
+                n_val = len(dataset) - 1
+            n_train = len(dataset) - n_val
 
+            generator = torch.Generator().manual_seed(self.cfg.seed)
+            train_ds, val_ds = random_split(
+                dataset, [n_train, n_val], generator=generator
+            )
+
+        use_drop_last = len(train_ds) >= self.cfg.batch_size
         train_loader = DataLoader(
             train_ds,
             batch_size=self.cfg.batch_size,
             shuffle=True,
-            drop_last=True,
+            drop_last=use_drop_last,
             num_workers=self.cfg.num_workers,
         )
         val_loader = DataLoader(
