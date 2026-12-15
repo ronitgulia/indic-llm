@@ -21,6 +21,7 @@ import math
 import os
 import re
 import sys
+import unicodedata
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -239,10 +240,11 @@ class IndicBM25Retriever:
 
     @staticmethod
     def _default_tokenizer(text: str) -> List[str]:
-        """Simple Devanagari and Latin token extractor."""
-        cleaned = re.sub(r"[^\w\u0900-\u097F]+", " ", text.lower())
+        """Extract tokens across Latin and all Indic Unicode blocks (preserving combining marks)."""
+        normalized = unicodedata.normalize("NFC", text).lower()
+        cleaned = re.sub(r"[^\w\u0900-\u0D7F\u1CD0-\u1CFF\uA8E0-\uA8FF]+", " ", normalized)
         tokens = cleaned.split()
-        return [t for t in tokens if len(t) > 0]
+        return [t for t in tokens if t]
 
     def index_documents(self, documents: List[IndicDocument]) -> None:
         """Build the inverted index and document length statistics."""
@@ -276,7 +278,7 @@ class IndicBM25Retriever:
 
     def retrieve(self, query: str, top_k: int = 3) -> List[SearchResult]:
         """Retrieve top_k documents scoring highest on query tokens."""
-        if not self.documents:
+        if not self.documents or top_k <= 0:
             return []
 
         query_tokens = self.tokenizer_fn(query)
@@ -444,7 +446,7 @@ class IndicDenseRetriever:
 
     def retrieve(self, query: str, top_k: int = 3) -> List[SearchResult]:
         """Retrieve top_k documents most semantically similar to query."""
-        if not self.documents or self.doc_embeddings is None:
+        if not self.documents or self.doc_embeddings is None or top_k <= 0:
             return []
 
         query_emb = self._encode_texts([query])  # (1, dim)
@@ -534,7 +536,7 @@ class HybridRetriever:
 
     def retrieve(self, query: str, top_k: int = 3) -> List[SearchResult]:
         """Retrieve top_k documents using reciprocal rank fusion."""
-        if not self.bm25_retriever.documents:
+        if not self.bm25_retriever.documents or top_k <= 0:
             return []
 
         n_candidates = max(top_k * 2, 10)
@@ -690,10 +692,15 @@ class IndicRAGEngine:
             prompt_tokens = [bos_id] + prompt_tokens
 
         eos_id = self.tokenizer.eos_id()
+        max_ctx = self.model.config.max_seq_len
+        if len(prompt_tokens) >= max_ctx:
+            prompt_tokens = prompt_tokens[-(max_ctx - 1) :] if max_ctx > 1 else prompt_tokens[:1]
         curr_tokens = torch.tensor([prompt_tokens], dtype=torch.long, device=self.device)
 
         generated_ids: List[int] = []
         for _ in range(max_new_tokens):
+            if curr_tokens.shape[1] >= max_ctx:
+                break
             logits, _ = self.model(curr_tokens)
             next_logits = logits[0, -1, :]
 
@@ -731,11 +738,13 @@ class IndicRAGEngine:
         # Format citations
         citations = []
         for res in retrieved_docs:
+            text = res.document.text
+            snippet = text[:120] + "..." if len(text) > 120 else text
             citations.append({
                 "citation_tag": f"[संदर्भ {res.rank}]",
                 "doc_id": res.document.doc_id,
                 "score": res.score,
-                "text_snippet": res.document.text[:120] + "...",
+                "text_snippet": snippet,
             })
 
         return RAGResponse(
