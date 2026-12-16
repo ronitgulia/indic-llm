@@ -272,13 +272,46 @@ class LLMRequestHandler(BaseHTTPRequestHandler):
             self._respond_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found"})
 
     def _extract_gen_config(self, payload: Dict[str, Any]) -> GenerationConfig:
+        raw_max_tokens = payload.get("max_tokens")
+        max_new_tokens = 256 if raw_max_tokens is None else int(raw_max_tokens)
+        if max_new_tokens < 1:
+            raise ValueError("'max_tokens' must be >= 1")
+
+        raw_temp = payload.get("temperature")
+        temperature = 0.8 if raw_temp is None else float(raw_temp)
+        if temperature < 0.0:
+            raise ValueError("'temperature' must be >= 0.0")
+
+        raw_top_p = payload.get("top_p")
+        top_p = 0.92 if raw_top_p is None else float(raw_top_p)
+        if not (0.0 < top_p <= 1.0):
+            raise ValueError("'top_p' must be in (0.0, 1.0]")
+
+        raw_top_k = payload.get("top_k")
+        top_k = 50 if raw_top_k is None else int(raw_top_k)
+        if top_k < 0:
+            raise ValueError("'top_k' must be >= 0")
+
+        raw_rep = payload.get("repetition_penalty")
+        repetition_penalty = 1.15 if raw_rep is None else float(raw_rep)
+        if repetition_penalty <= 0.0:
+            raise ValueError("'repetition_penalty' must be > 0.0")
+
+        raw_stop = payload.get("stop")
+        if raw_stop is None:
+            stop_sequences: List[str] = []
+        elif isinstance(raw_stop, list):
+            stop_sequences = [str(s) for s in raw_stop if s is not None]
+        else:
+            stop_sequences = [str(raw_stop)] if raw_stop else []
+
         return GenerationConfig(
-            max_new_tokens=payload.get("max_tokens", 256),
-            temperature=payload.get("temperature", 0.8),
-            top_p=payload.get("top_p", 0.92),
-            top_k=payload.get("top_k", 50),
-            repetition_penalty=payload.get("repetition_penalty", 1.15),
-            stop_sequences=payload.get("stop", []) if isinstance(payload.get("stop"), list) else ([payload["stop"]] if payload.get("stop") else []),
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            repetition_penalty=repetition_penalty,
+            stop_sequences=stop_sequences,
         )
 
     def _handle_chat_completions(self, payload: Dict[str, Any]) -> None:
@@ -305,11 +338,18 @@ class LLMRequestHandler(BaseHTTPRequestHandler):
             return
 
         is_json_mode, prompt = enforce_json_format(payload, prompt)
-        config = self._extract_gen_config(payload)
+        try:
+            config = self._extract_gen_config(payload)
+        except (TypeError, ValueError) as exc:
+            self._respond_json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": {"message": f"Invalid generation parameter: {exc}", "type": "invalid_request_error"}},
+            )
+            return
         req_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
         created = int(time.time())
 
-        stream = payload.get("stream", False)
+        stream = bool(payload.get("stream", False))
         start_time = time.time()
         GLOBAL_METRICS.active_requests.inc(1.0, {"endpoint": "/v1/chat/completions"})
         try:
@@ -360,6 +400,18 @@ class LLMRequestHandler(BaseHTTPRequestHandler):
                 1.0,
                 {"endpoint": "/v1/chat/completions", "method": "POST", "status": "200"},
             )
+        except Exception as exc:
+            log.exception("Unhandled error during chat completion %s", req_id)
+            GLOBAL_METRICS.requests_total.inc(
+                1.0,
+                {"endpoint": "/v1/chat/completions", "method": "POST", "status": "500"},
+            )
+            if not stream:
+                self._respond_json(
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    {"error": {"message": str(exc), "type": "server_error"}},
+                    req_id=req_id,
+                )
         finally:
             GLOBAL_METRICS.active_requests.dec(1.0, {"endpoint": "/v1/chat/completions"})
 
@@ -382,7 +434,8 @@ class LLMRequestHandler(BaseHTTPRequestHandler):
         last_heartbeat = time.time()
         try:
             for chunk_text, _ in GLOBAL_ENGINE.generate_stream(prompt, config):
-                GLOBAL_METRICS.tokens_generated_total.inc(1.0, {"model": GLOBAL_MODEL_NAME})
+                if chunk_text:
+                    GLOBAL_METRICS.tokens_generated_total.inc(1.0, {"model": GLOBAL_MODEL_NAME})
                 # Send SSE comment heartbeat if > 15s since last write
                 now = time.time()
                 if now - last_heartbeat > 15.0:
@@ -435,7 +488,14 @@ class LLMRequestHandler(BaseHTTPRequestHandler):
                 self._respond_json(HTTPStatus.BAD_REQUEST, err_payload)
                 return
 
-        config = self._extract_gen_config(payload)
+        try:
+            config = self._extract_gen_config(payload)
+        except (TypeError, ValueError) as exc:
+            self._respond_json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": {"message": f"Invalid generation parameter: {exc}", "type": "invalid_request_error"}},
+            )
+            return
         req_id = f"cmpl-{uuid.uuid4().hex[:12]}"
         created = int(time.time())
 
@@ -472,6 +532,16 @@ class LLMRequestHandler(BaseHTTPRequestHandler):
             )
             GLOBAL_METRICS.requests_total.inc(
                 1.0, {"endpoint": "/v1/completions", "method": "POST", "status": "200"}
+            )
+        except Exception as exc:
+            log.exception("Unhandled error during text completion %s", req_id)
+            GLOBAL_METRICS.requests_total.inc(
+                1.0, {"endpoint": "/v1/completions", "method": "POST", "status": "500"}
+            )
+            self._respond_json(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                {"error": {"message": str(exc), "type": "server_error"}},
+                req_id=req_id,
             )
         finally:
             GLOBAL_METRICS.active_requests.dec(1.0, {"endpoint": "/v1/completions"})

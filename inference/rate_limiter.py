@@ -9,6 +9,7 @@ Production security middleware for HTTP server endpoints:
 from __future__ import annotations
 
 import hmac
+import math
 import time
 from dataclasses import dataclass
 from threading import Lock
@@ -24,10 +25,11 @@ class RateLimitResult:
     retry_after: int
 
     def headers(self) -> Dict[str, str]:
+        reset_val = max(1, math.ceil(self.reset_after_seconds)) if self.reset_after_seconds > 0 else 0
         headers = {
             "RateLimit-Limit": str(self.limit),
             "RateLimit-Remaining": str(max(0, self.remaining)),
-            "RateLimit-Reset": str(max(1, int(self.reset_after_seconds))),
+            "RateLimit-Reset": str(reset_val),
         }
         if not self.allowed:
             headers["Retry-After"] = str(self.retry_after)
@@ -63,16 +65,25 @@ class TokenBucket:
 class TokenBucketRateLimiter:
     """Multi-client token bucket rate limiter with stale key eviction."""
 
-    def __init__(self, requests_per_minute: float = 60.0, burst: float = 10.0):
+    def __init__(
+        self,
+        requests_per_minute: float = 60.0,
+        burst: float = 10.0,
+        max_buckets: int = 10_000,
+    ):
         self.requests_per_minute = requests_per_minute
         self.capacity = burst
         self.refill_rate = requests_per_minute / 60.0
+        self.max_buckets = max(1, max_buckets)
         self.buckets: Dict[str, TokenBucket] = {}
         self.lock = Lock()
 
     def check(self, client_id: str, cost: float = 1.0) -> RateLimitResult:
         with self.lock:
             if client_id not in self.buckets:
+                if len(self.buckets) >= self.max_buckets:
+                    oldest_key = min(self.buckets, key=lambda k: self.buckets[k].last_update)
+                    del self.buckets[oldest_key]
                 self.buckets[client_id] = TokenBucket(self.capacity, self.refill_rate)
             bucket = self.buckets[client_id]
 
@@ -85,7 +96,7 @@ class TokenBucketRateLimiter:
             limit=limit,
             remaining=remaining,
             reset_after_seconds=wait_time if not allowed else (self.capacity - tokens_left) / max(self.refill_rate, 1e-4),
-            retry_after=max(1, int(wait_time)) if not allowed else 0,
+            retry_after=max(1, math.ceil(wait_time)) if not allowed else 0,
         )
 
     def cleanup_stale_buckets(self, ttl_seconds: float = 3600.0) -> int:
