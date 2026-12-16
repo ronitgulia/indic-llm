@@ -85,3 +85,33 @@ def test_batch_queue_exception_propagation():
             queue.submit("please fail here", config={})
     finally:
         queue.stop()
+
+
+def test_batch_queue_validation_and_stop_drains_pending():
+    with pytest.raises(ValueError, match="max_batch_size"):
+        DynamicBatchQueue(generate_fn=lambda p, c: ("", 0.0), max_batch_size=0)
+
+    def slow_gen(prompt: str, config: dict) -> tuple[str, float]:
+        time.sleep(0.05)
+        return "done", 1.0
+
+    queue = DynamicBatchQueue(generate_fn=slow_gen, max_batch_size=1, max_wait_ms=1.0)
+    queue.start()
+    try:
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            f1 = pool.submit(queue.submit, "first", {})
+            time.sleep(0.01)
+            f2 = pool.submit(queue.submit, "second", {}, 5.0)
+            f3 = pool.submit(queue.submit, "third", {}, 5.0)
+            time.sleep(0.01)
+            queue.stop()
+
+            assert f1.result(timeout=2.0) == ("done", 1.0)
+            for pending_f in (f2, f3):
+                try:
+                    res = pending_f.result(timeout=1.0)
+                    assert res == ("done", 1.0)
+                except RuntimeError as exc:
+                    assert "shut down" in str(exc)
+    finally:
+        queue.stop()

@@ -162,3 +162,26 @@ def test_http_request_handler_auth_and_rate_limit():
     finally:
         serve.GLOBAL_AUTH = original_auth
         serve.GLOBAL_RATE_LIMITER = original_limiter
+
+
+def test_token_bucket_evicts_oldest_when_max_buckets_reached():
+    limiter = TokenBucketRateLimiter(requests_per_minute=60.0, burst=2.0, max_buckets=2)
+    limiter.check("client-1")
+    time.sleep(0.01)
+    limiter.check("client-2")
+    time.sleep(0.01)
+    limiter.check("client-3")
+
+    assert len(limiter.buckets) == 2
+    assert "client-1" not in limiter.buckets
+    assert "client-2" in limiter.buckets
+    assert "client-3" in limiter.buckets
+
+
+def test_rate_limit_retry_after_ceils_fractional_wait():
+    limiter = TokenBucketRateLimiter(requests_per_minute=30.0, burst=1.0)
+    assert limiter.check("c1").allowed is True
+    denied = limiter.check("c1")
+    assert denied.allowed is False
+    # 30 rpm = 0.5 tokens/sec -> 1 token deficit takes ~2s, must not round down below 2
+    assert denied.retry_after >= 2

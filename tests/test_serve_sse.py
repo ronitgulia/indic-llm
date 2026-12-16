@@ -148,6 +148,27 @@ def test_serve_multiturn_query_routing_and_json_mode():
         # 5. format_chat_messages unit check
         formatted = format_chat_messages(body["messages"])
         assert "<<SYS>>" in formatted and "Hello!" in formatted
+
+        # 6. Explicit null sampling params fall back to defaults cleanly
+        null_body = {
+            "messages": [{"role": "user", "content": "Hello"}],
+            "max_tokens": None,
+            "temperature": None,
+        }
+        null_handler = _make_server_handler("POST", "/v1/chat/completions", body=null_body)
+        null_handler.client_address = ("127.0.0.1", 12345)
+        null_handler.do_POST()
+        null_handler.send_response.assert_called_with(200)
+
+        # 7. Invalid negative max_tokens returns 400
+        invalid_body = {
+            "messages": [{"role": "user", "content": "Hello"}],
+            "max_tokens": 0,
+        }
+        invalid_handler = _make_server_handler("POST", "/v1/chat/completions", body=invalid_body)
+        invalid_handler.client_address = ("127.0.0.1", 12345)
+        invalid_handler.do_POST()
+        invalid_handler.send_response.assert_called_with(400)
     finally:
         serve.GLOBAL_ENGINE = orig_engine
         serve.GLOBAL_AUTH = orig_auth
