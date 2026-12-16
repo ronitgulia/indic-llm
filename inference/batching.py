@@ -42,6 +42,10 @@ class DynamicBatchQueue:
         max_batch_size: int = 8,
         max_wait_ms: float = 15.0,
     ):
+        if max_batch_size < 1:
+            raise ValueError(f"max_batch_size must be >= 1, got {max_batch_size}")
+        if max_wait_ms < 0:
+            raise ValueError(f"max_wait_ms must be >= 0, got {max_wait_ms}")
         self.generate_fn = generate_fn
         self.max_batch_size = max_batch_size
         self.max_wait_sec = max_wait_ms / 1000.0
@@ -78,6 +82,13 @@ class DynamicBatchQueue:
         self._shutdown_event.set()
         if self._worker_thread and self._worker_thread.is_alive():
             self._worker_thread.join(timeout=timeout)
+        while True:
+            try:
+                pending = self._queue.get_nowait()
+            except queue.Empty:
+                break
+            if not pending.future.done():
+                pending.future.set_exception(RuntimeError("DynamicBatchQueue is shut down"))
 
     def submit(
         self,
@@ -142,9 +153,15 @@ class DynamicBatchQueue:
         for req in batch:
             try:
                 result = self.generate_fn(req.prompt, req.config)
-                req.future.set_result(result)
+                if not req.future.done():
+                    req.future.set_result(result)
             except Exception as exc:
-                req.future.set_exception(exc)
+                if not req.future.done():
+                    req.future.set_exception(exc)
+
+    @property
+    def pending_count(self) -> int:
+        return self._queue.qsize()
 
     @property
     def average_batch_size(self) -> float:
