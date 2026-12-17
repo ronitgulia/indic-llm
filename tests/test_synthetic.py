@@ -126,3 +126,19 @@ def test_stratified_sample():
     bn_count = sum(1 for s in balanced if s.language == "bn")
     assert hi_count == 2
     assert bn_count == 2
+
+
+def test_reasoning_response_newline_and_indic_dedup():
+    seed_item = [{"instruction": "जल संरक्षण क्यों आवश्यक है?", "response": "जल जीवन का आधार है और इसकी बचत जरूरी है।", "language": "hi"}]
+    gen = SyntheticDataGenerator(seed_instructions=seed_item, seed=7)
+    gen.mutator.MUTATION_TYPES = ["increase_reasoning_steps"]
+    samples = gen.generate_batch(count=1, target_languages=["hi"])
+    assert len(samples) == 1
+    assert "\\n2." not in samples[0].response
+    assert "\n2." in samples[0].response
+
+    # Distinct Indic words sharing base consonants but differing in matras should not collide
+    a = SyntheticSample("काम का समय", "उत्तर", "hi", "seed")
+    b = SyntheticSample("कीमत की सीमा", "उत्तर", "hi", "seed")
+    unique = SyntheticDataGenerator.deduplicate([a, b], threshold=0.8)
+    assert len(unique) == 2

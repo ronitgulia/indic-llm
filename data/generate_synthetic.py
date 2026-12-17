@@ -184,7 +184,7 @@ class SyntheticDataGenerator:
 
             # Adapt response with step explanation if needed
             if mutation == "increase_reasoning_steps":
-                resp = f"1. प्राथमिक विश्लेषण: {resp} \\n2. निष्कर्ष: उपर्युक्त बिंदुओं के आधार पर यह स्पष्ट है।"
+                resp = f"1. प्राथमिक विश्लेषण: {resp}\n2. निष्कर्ष: उपर्युक्त बिंदुओं के आधार पर यह स्पष्ट है।"
 
             is_valid, reason = self.filter_quality(mutated_inst, resp)
             if not is_valid:
@@ -236,7 +236,7 @@ class SyntheticDataGenerator:
         token_sets: list[set[str]] = []
 
         for sample in samples:
-            tokens = set(re.findall(r"\w+", sample.instruction.lower()))
+            tokens = set(re.findall(r"[\w\u0900-\u0D7F]+", sample.instruction.lower()))
             if not tokens:
                 continue
             is_dup = False
