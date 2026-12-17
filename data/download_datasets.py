@@ -13,7 +13,12 @@ import argparse
 import json
 import logging
 import os
-from typing import Optional
+from typing import Any, Optional
+
+try:
+    from datasets import load_dataset  # type: ignore[import-not-found]
+except ImportError:
+    load_dataset = None  # type: ignore[assignment]
 
 logging.basicConfig(
     level=logging.INFO,
@@ -23,15 +28,31 @@ logging.basicConfig(
 log = logging.getLogger("download")
 
 
+def _require_load_dataset() -> Any:
+    if load_dataset is None:
+        raise ImportError(
+            "The 'datasets' package is required to download corpora: pip install datasets"
+        )
+    return load_dataset
+
+
 def download_hindi_data(save_dir: str = "data/raw") -> str:
     """Download IITB English-Hindi parallel training corpus to JSONL."""
     os.makedirs(save_dir, exist_ok=True)
     save_path = os.path.join(save_dir, "hindi_english_parallel.jsonl")
+    tmp_path = f"{save_path}.tmp"
 
     log.info("Downloading IITB Hindi-English parallel corpus...")
-    from datasets import load_dataset
-    dataset = load_dataset("cfilt/iitb-english-hindi", split="train")
-    dataset.to_json(save_path, lines=True, force_ascii=False)
+    loader = _require_load_dataset()
+    dataset = loader("cfilt/iitb-english-hindi", split="train")
+    try:
+        dataset.to_json(tmp_path, lines=True, force_ascii=False)
+        if os.path.exists(tmp_path):
+            os.replace(tmp_path, save_path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
     log.info("Saved parallel dataset -> %s (%d samples)", save_path, len(dataset))
     return save_path
 
@@ -40,15 +61,23 @@ def download_indic_instruct(save_dir: str = "data/raw") -> str:
     """Download Indic instruction-tuning dataset to JSONL."""
     os.makedirs(save_dir, exist_ok=True)
     save_path = os.path.join(save_dir, "indic_instruct_hi.jsonl")
+    tmp_path = f"{save_path}.tmp"
 
     log.info("Downloading Indic instruct dataset (Anudesh)...")
-    from datasets import load_dataset
-    dataset = load_dataset(
+    loader = _require_load_dataset()
+    dataset = loader(
         "ai4bharat/indic-instruct-data-v0.1",
         "anudesh",
         split="hi",
     )
-    dataset.to_json(save_path, lines=True, force_ascii=False)
+    try:
+        dataset.to_json(tmp_path, lines=True, force_ascii=False)
+        if os.path.exists(tmp_path):
+            os.replace(tmp_path, save_path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
     log.info("Saved instruct dataset -> %s (%d samples)", save_path, len(dataset))
     return save_path
 
@@ -63,8 +92,8 @@ def download_sangraha(save_dir: str = "data/raw", max_samples: int = 50000) -> s
     tmp_path = f"{save_path}.tmp"
 
     log.info("Downloading Sangraha Hindi subset (max %d samples)...", max_samples)
-    from datasets import load_dataset
-    dataset = load_dataset(
+    loader = _require_load_dataset()
+    dataset = loader(
         "ai4bharat/sangraha",
         "verified",
         split="hin",

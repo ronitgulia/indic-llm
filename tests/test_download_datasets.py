@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "data"))
 from download_datasets import download_hindi_data, download_indic_instruct, download_sangraha, main
 
 
-@patch("datasets.load_dataset")
+@patch("download_datasets.load_dataset")
 def test_download_hindi_data(mock_load, tmp_path: Path):
     mock_ds = MagicMock()
     mock_ds.__len__.return_value = 5
@@ -27,7 +27,7 @@ def test_download_hindi_data(mock_load, tmp_path: Path):
     mock_ds.to_json.assert_called_once()
 
 
-@patch("datasets.load_dataset")
+@patch("download_datasets.load_dataset")
 def test_download_indic_instruct(mock_load, tmp_path: Path):
     mock_ds = MagicMock()
     mock_ds.__len__.return_value = 10
@@ -41,7 +41,7 @@ def test_download_indic_instruct(mock_load, tmp_path: Path):
     mock_ds.to_json.assert_called_once()
 
 
-@patch("datasets.load_dataset")
+@patch("download_datasets.load_dataset")
 def test_download_sangraha(mock_load, tmp_path: Path):
     mock_samples = [{"text": f"नमुना {i}"} for i in range(5)]
     mock_load.return_value = iter(mock_samples)
