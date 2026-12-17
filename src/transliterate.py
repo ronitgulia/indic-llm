@@ -12,8 +12,14 @@ from __future__ import annotations
 
 import argparse
 import logging
+import unicodedata
 from enum import Enum
 from typing import Dict, Tuple
+
+try:
+    from dravidian_fallbacks import TAMIL_ASPIRATE_FALLBACKS
+except ImportError:
+    from src.dravidian_fallbacks import TAMIL_ASPIRATE_FALLBACKS  # type: ignore[no-redef]
 
 logging.basicConfig(
     level=logging.INFO,
@@ -54,7 +60,11 @@ def detect_script(text: str) -> ScriptType:
     for ch in text:
         cp = ord(ch)
         for st, (start, end) in UNICODE_RANGES.items():
-            if start <= cp <= end:
+            if st == ScriptType.LATIN:
+                if (0x0041 <= cp <= 0x005A) or (0x0061 <= cp <= 0x007A):
+                    counts[st] += 1
+                    break
+            elif start <= cp <= end:
                 counts[st] += 1
                 break
 
@@ -128,6 +138,18 @@ SCRIPT_OFFSETS = {
 }
 
 
+_EXTRA_TAMIL_FALLBACKS: Dict[str, str] = {
+    **TAMIL_ASPIRATE_FALLBACKS,
+    "ठ": "ட",
+    "ढ": "ட",
+    "थ": "த",
+    "ध": "த",
+    "फ": "ப",
+    "भ": "ப",
+    "श": "ச",
+}
+
+
 def devanagari_to_script(text: str, target_script: ScriptType) -> str:
     if target_script == ScriptType.DEVANAGARI or target_script not in SCRIPT_OFFSETS:
         return text
@@ -136,11 +158,18 @@ def devanagari_to_script(text: str, target_script: ScriptType) -> str:
     converted = []
 
     for ch in text:
+        if target_script == ScriptType.TAMIL and ch in _EXTRA_TAMIL_FALLBACKS:
+            converted.append(_EXTRA_TAMIL_FALLBACKS[ch])
+            continue
         cp = ord(ch)
         if 0x0900 <= cp <= 0x097F:
             target_cp = cp + offset
             try:
-                converted.append(chr(target_cp))
+                mapped = chr(target_cp)
+                if unicodedata.category(mapped) != "Cn":
+                    converted.append(mapped)
+                else:
+                    converted.append(ch)
             except ValueError:
                 converted.append(ch)
         else:

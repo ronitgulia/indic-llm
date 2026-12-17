@@ -45,3 +45,18 @@ def test_devanagari_to_script():
 
     gujarati_text = devanagari_to_script(dev_text, ScriptType.GUJARATI)
     assert detect_script(gujarati_text) == ScriptType.GUJARATI
+
+
+def test_detect_script_ignores_ascii_punctuation():
+    assert detect_script("___[\\]^`") == ScriptType.UNKNOWN
+    assert detect_script("___[भारत]") == ScriptType.DEVANAGARI
+
+
+def test_tamil_aspirate_fallback_avoids_unassigned_codepoints():
+    import unicodedata
+
+    tamil = devanagari_to_script("भारत खबर", ScriptType.TAMIL)
+    assert detect_script(tamil) == ScriptType.TAMIL
+    for ch in tamil:
+        if not ch.isspace():
+            assert unicodedata.category(ch) != "Cn"
