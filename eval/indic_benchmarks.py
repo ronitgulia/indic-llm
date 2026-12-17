@@ -113,44 +113,64 @@ def compute_chrf(
     beta: float = 2.0,
 ) -> float:
     """Calculate corpus ChrF++ score across character and word n-grams (0.0 to 100.0)."""
-    if not hypotheses or not references:
+    if not hypotheses or not references or len(hypotheses) != len(references):
         return 0.0
+    if char_order < 1 or word_order < 0 or beta <= 0:
+        raise ValueError("char_order must be >= 1, word_order >= 0, and beta > 0")
 
-    total_char_f = 0.0
-    for hyp, refs in zip(hypotheses, references):
+    def _single_ref_chrf(hyp: str, ref: str) -> float:
         hyp_chars = [c for c in hyp if not c.isspace()]
-        ref_chars_list = [[c for c in r if not c.isspace()] for r in refs]
+        ref_chars = [c for c in ref if not c.isspace()]
+        hyp_words = tokenize_indic(hyp)
+        ref_words = tokenize_indic(ref)
 
-        sent_precisions = []
-        sent_recalls = []
+        sent_precisions: list[float] = []
+        sent_recalls: list[float] = []
 
         for n in range(1, char_order + 1):
             hyp_ngrams = collections.Counter(
                 "".join(hyp_chars[i:i + n]) for i in range(len(hyp_chars) - n + 1)
             )
-            # Match against primary reference
             ref_ngrams = collections.Counter(
-                "".join(ref_chars_list[0][i:i + n]) for i in range(len(ref_chars_list[0]) - n + 1)
+                "".join(ref_chars[i:i + n]) for i in range(len(ref_chars) - n + 1)
             )
             matched = sum(min(count, ref_ngrams.get(ng, 0)) for ng, count in hyp_ngrams.items())
             total_hyp = max(0, len(hyp_chars) - n + 1)
-            total_ref = max(0, len(ref_chars_list[0]) - n + 1)
+            total_ref = max(0, len(ref_chars) - n + 1)
 
-            p = matched / total_hyp if total_hyp > 0 else 0.0
-            r = matched / total_ref if total_ref > 0 else 0.0
-            sent_precisions.append(p)
-            sent_recalls.append(r)
+            sent_precisions.append(matched / total_hyp if total_hyp > 0 else 0.0)
+            sent_recalls.append(matched / total_ref if total_ref > 0 else 0.0)
 
-        avg_p = sum(sent_precisions) / char_order if sent_precisions else 0.0
-        avg_r = sum(sent_recalls) / char_order if sent_recalls else 0.0
+        for n in range(1, word_order + 1):
+            hyp_w_ngrams = collections.Counter(
+                tuple(hyp_words[i:i + n]) for i in range(len(hyp_words) - n + 1)
+            )
+            ref_w_ngrams = collections.Counter(
+                tuple(ref_words[i:i + n]) for i in range(len(ref_words) - n + 1)
+            )
+            matched_w = sum(min(count, ref_w_ngrams.get(ng, 0)) for ng, count in hyp_w_ngrams.items())
+            total_hyp_w = max(0, len(hyp_words) - n + 1)
+            total_ref_w = max(0, len(ref_words) - n + 1)
+
+            sent_precisions.append(matched_w / total_hyp_w if total_hyp_w > 0 else 0.0)
+            sent_recalls.append(matched_w / total_ref_w if total_ref_w > 0 else 0.0)
+
+        total_orders = char_order + word_order
+        avg_p = sum(sent_precisions) / total_orders
+        avg_r = sum(sent_recalls) / total_orders
 
         if (avg_p + avg_r) > 0:
-            f = ((1 + beta ** 2) * avg_p * avg_r) / ((beta ** 2 * avg_p) + avg_r)
-        else:
-            f = 0.0
-        total_char_f += f
+            return ((1 + beta ** 2) * avg_p * avg_r) / ((beta ** 2 * avg_p) + avg_r)
+        return 0.0
 
-    return round((total_char_f / len(hypotheses)) * 100.0, 2)
+    total_f = 0.0
+    for hyp, refs in zip(hypotheses, references):
+        if not refs:
+            continue
+        best_f = max(_single_ref_chrf(hyp, r) for r in refs)
+        total_f += best_f
+
+    return round((total_f / len(hypotheses)) * 100.0, 2)
 
 
 class IndicReasoningBenchmark:
@@ -172,7 +192,9 @@ class IndicReasoningBenchmark:
         for item in predictions:
             pred_ans = str(item.get("predicted_answer", "")).strip().lower()
             gold_ans = str(item.get("ground_truth", "")).strip().lower()
-            if pred_ans == gold_ans or gold_ans in pred_ans:
+            if not gold_ans:
+                continue
+            if pred_ans == gold_ans or re.search(rf"(?<!\w){re.escape(gold_ans)}(?!\w)", pred_ans):
                 correct += 1
 
         acc = round((correct / total) * 100.0, 2)

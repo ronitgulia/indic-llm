@@ -61,3 +61,22 @@ def test_cross_lingual_transfer():
     tgt = [72.0, 81.0]
     parity = CrossLingualTransferScore.compute_parity(src, tgt)
     assert parity == 90.0
+
+
+def test_chrf_multiref_and_word_order():
+    hyps = ["भारत एक महान देश है।"]
+    refs = [["कुछ अलग वाक्य", "भारत एक महान देश है।"]]
+    score = compute_chrf(hyps, refs, word_order=2)
+    assert score >= 99.0
+
+
+def test_reasoning_numeric_boundary_avoids_false_positive():
+    from eval.indic_benchmarks import IndicReasoningBenchmark
+
+    bench = IndicReasoningBenchmark()
+    preds = [
+        {"predicted_answer": "19", "ground_truth": "9"},
+        {"predicted_answer": "उत्तर 9 है", "ground_truth": "9"},
+    ]
+    res = bench.evaluate_predictions(preds)
+    assert res.score == pytest.approx(50.0, 0.1)
