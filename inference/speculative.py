@@ -134,15 +134,18 @@ class SpeculativeEngine:
         self.target_model.eval().to(self.device)
         self.draft_model.eval().to(self.device)
 
+    @staticmethod
+    def _logits_to_probs(last_logits: torch.Tensor, temperature: float = 1.0) -> torch.Tensor:
+        if temperature <= 1e-4:
+            probs = torch.zeros_like(last_logits)
+            probs[torch.argmax(last_logits)] = 1.0
+            return probs
+        return F.softmax(last_logits / max(1e-5, temperature), dim=-1)
+
     def _get_probs(self, model: IndicLLM, input_ids: torch.Tensor, temperature: float = 1.0) -> torch.Tensor:
         with torch.no_grad():
             logits, _ = model(input_ids)
-            last_logits = logits[0, -1, :]
-            if temperature <= 1e-4:
-                probs = torch.zeros_like(last_logits)
-                probs[torch.argmax(last_logits)] = 1.0
-                return probs
-            return F.softmax(last_logits / max(1e-5, temperature), dim=-1)
+            return self._logits_to_probs(logits[0, -1, :], temperature)
 
     @torch.no_grad()
     def generate(
@@ -153,10 +156,16 @@ class SpeculativeEngine:
         cfg = config or SpeculativeConfig()
         t_start = time.time()
 
+        max_ctx = min(self.target_model.config.max_seq_len, self.draft_model.config.max_seq_len)
         prompt_tokens = self.tokenizer.encode(prompt, out_type=int)
         bos_id = self.tokenizer.bos_id()
         if bos_id >= 0 and (not prompt_tokens or prompt_tokens[0] != bos_id):
             prompt_tokens = [bos_id] + prompt_tokens
+        if not prompt_tokens:
+            prompt_tokens = [bos_id if bos_id >= 0 else 0]
+        if len(prompt_tokens) >= max_ctx:
+            keep = max(1, max_ctx - 1)
+            prompt_tokens = prompt_tokens[-keep:]
 
         eos_id = self.tokenizer.eos_id()
         curr_seq = list(prompt_tokens)
@@ -165,15 +174,25 @@ class SpeculativeEngine:
         accepted_tokens = 0
         target_passes = 0
         generated_token_ids: List[int] = []
+        active_stops = [s for s in cfg.stop_sequences if s]
+        hit_stop = False
 
-        while len(generated_token_ids) < cfg.max_new_tokens:
+        while len(generated_token_ids) < cfg.max_new_tokens and len(curr_seq) < max_ctx:
+            remaining_tokens = cfg.max_new_tokens - len(generated_token_ids)
+            remaining_ctx = max_ctx - len(curr_seq)
+            n_draft = min(cfg.draft_steps, remaining_tokens, remaining_ctx)
+            if n_draft <= 0:
+                break
+
             draft_tokens: List[int] = []
             draft_probs_list: List[torch.Tensor] = []
 
             draft_input = torch.tensor([curr_seq], dtype=torch.long, device=self.device)
-            for _ in range(cfg.draft_steps):
-                p_d = self._get_probs(self.draft_model, draft_input, cfg.temperature)
-                tok = sample_token(p_d, temperature=cfg.temperature, top_p=cfg.top_p)
+            for _ in range(n_draft):
+                draft_logits, _ = self.draft_model(draft_input)
+                last_draft_logits = draft_logits[0, -1, :]
+                p_d = self._logits_to_probs(last_draft_logits, cfg.temperature)
+                tok = sample_token(last_draft_logits, temperature=cfg.temperature, top_p=cfg.top_p)
                 draft_tokens.append(tok)
                 draft_probs_list.append(p_d)
                 draft_input = torch.cat(
@@ -194,7 +213,7 @@ class SpeculativeEngine:
             for step_idx, draft_tok in enumerate(draft_tokens):
                 pos = prefix_len + step_idx - 1
                 logits_at_pos = target_logits[0, pos, :]
-                p_t = F.softmax(logits_at_pos / max(1e-5, cfg.temperature), dim=-1)
+                p_t = self._logits_to_probs(logits_at_pos, cfg.temperature)
                 p_d = draft_probs_list[step_idx]
 
                 accepted, corrected = speculative_step(p_t, p_d, draft_tok)
@@ -206,22 +225,42 @@ class SpeculativeEngine:
                         break
                 else:
                     all_accepted = False
-                    if corrected is not None:
+                    if corrected is not None and len(generated_token_ids) < cfg.max_new_tokens:
                         curr_seq.append(corrected)
                         generated_token_ids.append(corrected)
                     break
 
-            if all_accepted and generated_token_ids and generated_token_ids[-1] != eos_id:
+            if (
+                all_accepted
+                and generated_token_ids
+                and generated_token_ids[-1] != eos_id
+                and len(generated_token_ids) < cfg.max_new_tokens
+                and len(curr_seq) < max_ctx
+            ):
                 bonus_logits = target_logits[0, prefix_len + len(draft_tokens) - 1, :]
                 bonus_tok = sample_token(bonus_logits, temperature=cfg.temperature, top_p=cfg.top_p)
                 curr_seq.append(bonus_tok)
                 generated_token_ids.append(bonus_tok)
 
-            if generated_token_ids and generated_token_ids[-1] == eos_id:
+            if active_stops and generated_token_ids:
+                decoded_now = self.tokenizer.decode(generated_token_ids)
+                if any(s in decoded_now for s in active_stops):
+                    hit_stop = True
+
+            if hit_stop or (generated_token_ids and generated_token_ids[-1] == eos_id):
                 break
 
         total_time = max(1e-4, time.time() - t_start)
         gen_text = self.tokenizer.decode(generated_token_ids)
+        if active_stops and gen_text:
+            earliest_idx: Optional[int] = None
+            for stop in active_stops:
+                pos = gen_text.find(stop)
+                if pos != -1 and (earliest_idx is None or pos < earliest_idx):
+                    earliest_idx = pos
+            if earliest_idx is not None:
+                gen_text = gen_text[:earliest_idx]
+
         acc_rate = (accepted_tokens / max(1, total_draft_tokens)) * 100.0
         tok_s = len(generated_token_ids) / total_time
 
