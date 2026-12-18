@@ -82,3 +82,32 @@ def test_sample_token_greedy():
 def test_compute_speculative_speedup():
     speedup = compute_speculative_speedup(20.0, 50.0)
     assert speedup == 2.5
+
+
+def test_speculative_respects_max_new_tokens_and_context_limit():
+    cfg = ModelConfig(vocab_size=30, dim=16, n_layers=1, n_heads=2, n_kv_heads=2, max_seq_len=12, dropout=0.0)
+    shared = IndicLLM(cfg)
+
+    class LongPromptTokenizer(DummyTokenizer):
+        def encode(self, text: str, out_type: type = int) -> List[int]:
+            return [3] * 25
+
+    tok = LongPromptTokenizer(vocab_size=30)
+    engine = SpeculativeEngine(shared, shared, tok, device=torch.device("cpu"))
+    spec_cfg = SpeculativeConfig(draft_steps=4, max_new_tokens=3, temperature=0.0)
+    _, metrics = engine.generate("अति लंबा प्रॉम्प्ट", spec_cfg)
+    assert 0 < metrics.tokens_generated <= 3
+
+
+def test_speculative_stop_sequences_trimming():
+    cfg = ModelConfig(vocab_size=30, dim=16, n_layers=1, n_heads=2, n_kv_heads=2, max_seq_len=32, dropout=0.0)
+    shared = IndicLLM(cfg)
+
+    class StopTokenizer(DummyTokenizer):
+        def decode(self, token_ids: List[int]) -> str:
+            return "नमस्ते<END>अतिरिक्त"
+
+    engine = SpeculativeEngine(shared, shared, StopTokenizer(vocab_size=30), device=torch.device("cpu"))
+    spec_cfg = SpeculativeConfig(draft_steps=2, max_new_tokens=4, temperature=0.0, stop_sequences=["<END>"])
+    text, _ = engine.generate("परीक्षण", spec_cfg)
+    assert text == "नमस्ते"
