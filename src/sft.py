@@ -598,6 +598,7 @@ class SFTTrainer:
         micro_step = 0
         running_loss = 0.0
         best_val_loss = float("inf")
+        last_val_loss: Optional[float] = None
         t_start = time.time()
 
         train_iter = iter(self.train_loader)
@@ -676,8 +677,11 @@ class SFTTrainer:
                     running_loss = 0.0
 
                 # Validation & Checkpointing
+                evaluated_this_step = False
                 if step % cfg.eval_every == 0 or step == cfg.max_steps:
                     val_loss, val_ppl, val_acc = self.evaluate()
+                    last_val_loss = val_loss
+                    evaluated_this_step = True
                     log.info(
                         "  [Validation] step %d: loss=%.4f | ppl=%.2f | token_acc=%.2f%%",
                         step,
@@ -697,6 +701,7 @@ class SFTTrainer:
                     if val_loss < best_val_loss:
                         best_val_loss = val_loss
                         best_path = os.path.join(cfg.output_dir, "sft_best.pt")
+                        os.makedirs(cfg.output_dir, exist_ok=True)
                         torch.save(
                             {
                                 "step": step,
@@ -709,7 +714,8 @@ class SFTTrainer:
                         log.info("  ★ New best SFT model saved: %s", best_path)
 
                 if step % cfg.save_every == 0:
-                    self._save_checkpoint(step, val_loss=running_loss)
+                    ckpt_val_loss = last_val_loss if (evaluated_this_step and last_val_loss is not None) else self.evaluate()[0]
+                    self._save_checkpoint(step, val_loss=ckpt_val_loss)
 
         total_time = (time.time() - t_start) / 60.0
         log.info("SFT complete in %.1f minutes. Best val loss: %.4f", total_time, best_val_loss)

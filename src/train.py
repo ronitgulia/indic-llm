@@ -285,7 +285,7 @@ def save_checkpoint(
 
     # Save metadata JSON alongside checkpoint for quick inspection
     meta_path = ckpt_path.replace(".pt", "_meta.json")
-    with open(meta_path, "w") as mf:
+    with open(meta_path, "w", encoding="utf-8") as mf:
         json.dump({"step": step, "val_loss": val_loss, "path": ckpt_path}, mf, indent=2)
 
     best_checkpoints.append((val_loss, ckpt_path))
@@ -385,22 +385,32 @@ class Trainer:
             max_seq_len=cfg.max_seq_len,
         )
 
-        val_size = max(1, int(len(full_dataset) * cfg.val_fraction))
-        train_size = len(full_dataset) - val_size
-        # Use a seeded Generator so the train/val split is identical across
-        # every run and resume — prevents data leakage between splits.
-        split_gen = torch.Generator().manual_seed(cfg.seed)
-        train_ds, val_ds = random_split(
-            full_dataset, [train_size, val_size], generator=split_gen
-        )
+        if len(full_dataset) == 0:
+            raise ValueError("No valid training samples found in configured data_paths")
 
+        if len(full_dataset) == 1:
+            train_ds = full_dataset
+            val_ds = full_dataset
+        else:
+            val_size = max(1, int(len(full_dataset) * cfg.val_fraction))
+            if val_size >= len(full_dataset):
+                val_size = len(full_dataset) - 1
+            train_size = len(full_dataset) - val_size
+            # Use a seeded Generator so the train/val split is identical across
+            # every run and resume — prevents data leakage between splits.
+            split_gen = torch.Generator().manual_seed(cfg.seed)
+            train_ds, val_ds = random_split(
+                full_dataset, [train_size, val_size], generator=split_gen
+            )
+
+        use_drop_last = len(train_ds) >= cfg.batch_size
         self.train_loader = DataLoader(
             train_ds,
             batch_size=cfg.batch_size,
             shuffle=True,
             num_workers=cfg.num_workers,
             collate_fn=collate_fn,
-            drop_last=True,
+            drop_last=use_drop_last,
         )
         self.val_loader = DataLoader(
             val_ds,
@@ -452,8 +462,9 @@ class Trainer:
         )
 
         # ── AMP scaler ─────────────────────────────────────────────────
-        self.scaler = torch.cuda.amp.GradScaler(
-            enabled=(cfg.use_amp and self.device.type == "cuda")
+        self.scaler = torch.amp.GradScaler(
+            "cuda",
+            enabled=(cfg.use_amp and self.device.type == "cuda"),
         )
 
         # ── Resume ─────────────────────────────────────────────────────
@@ -557,7 +568,7 @@ class Trainer:
 
             # ── Grad clip + step ─────────────────────────────────────────
             scaler.unscale_(optimizer)
-            grad_norm = nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
+            grad_norm = float(nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip).item())
 
             # ── Gradient-aware LR recovery ────────────────────────────────
             # If grad norm spikes well above the running average, temporarily
