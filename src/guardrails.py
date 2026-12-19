@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import List, Optional, Tuple
@@ -88,7 +89,9 @@ class ToxicityClassifier:
             self.lexicon.update(custom_words)
 
     def analyze(self, text: str) -> Tuple[float, List[str]]:
-        words = re.findall(r"[\w\u0900-\u097F]+", text.lower())
+        normalized = unicodedata.normalize("NFC", text).lower()
+        # Exclude Devanagari danda/double-danda (। U+0964, ॥ U+0965) from word tokens
+        words = re.findall(r"[\w\u0900-\u0963\u0966-\u097F]+", normalized)
         flagged = [w for w in words if w in self.lexicon]
         score = min(1.0, len(flagged) / max(1, len(words)) * 5.0)
         return score, flagged

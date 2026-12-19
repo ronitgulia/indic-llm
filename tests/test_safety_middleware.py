@@ -85,3 +85,11 @@ def test_safety_middleware_messages_and_blocking():
     assert ok is False
     assert err is not None
     assert err["error"]["code"] == ERR_PII_DETECTED
+
+
+def test_safety_middleware_preserves_metadata_and_handles_null_content():
+    mw = SafetyMiddleware(block_on_pii=False, enabled=True)
+    verdict = mw.inspect_messages([{"role": "assistant", "content": None, "name": "helper"}])  # type: ignore[list-item]
+    assert verdict.allowed is True
+    assert verdict.sanitized_messages[0]["content"] == ""
+    assert verdict.sanitized_messages[0]["name"] == "helper"

@@ -75,16 +75,18 @@ class SafetyMiddleware:
 
         for msg in messages:
             role = msg.get("role", "")
-            content = msg.get("content", "")
-            if not isinstance(content, str):
-                content = str(content)
+            raw_content = msg.get("content", "")
+            content = "" if raw_content is None else (raw_content if isinstance(raw_content, str) else str(raw_content))
 
             res: GuardrailResult = self.guardrails.process_input(content)
             total_pii += len(res.pii_redacted)
             if not res.is_safe:
                 all_reasons.extend(res.flagged_reasons)
 
-            sanitized_messages.append({"role": role, "content": res.sanitized_text})
+            sanitized_msg = dict(msg)
+            sanitized_msg["role"] = role
+            sanitized_msg["content"] = res.sanitized_text
+            sanitized_messages.append(sanitized_msg)
 
         if all_reasons:
             return SafetyVerdict(

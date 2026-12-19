@@ -69,3 +69,10 @@ def test_indic_guardrails_end_to_end():
     assert res_safe.is_safe is not False
     assert "[फोन नंबर]" in res_unsafe.sanitized_text
     assert "PROMPT_INJECTION_DETECTED" in res_unsafe.flagged_reasons
+
+
+def test_toxicity_classifier_strips_devanagari_danda():
+    clf = ToxicityClassifier()
+    score, flagged = clf.analyze("यह पूरी तरह गाली।")
+    assert score > 0.0
+    assert "गाली" in flagged
