@@ -113,6 +113,23 @@ def build_hf_config(cfg: ModelConfig) -> Dict[str, Any]:
     }
 
 
+def _build_model_config_from_ckpt(ckpt: Dict[str, Any]) -> ModelConfig:
+    """Reconstruct ModelConfig from a saved checkpoint dict."""
+    raw_cfg = ckpt.get("model_config") or ckpt.get("config") or {}
+    return ModelConfig(
+        vocab_size=raw_cfg.get("vocab_size", 32000),
+        dim=raw_cfg.get("model_dim", raw_cfg.get("dim", 512)),
+        n_layers=raw_cfg.get("n_layers", 8),
+        n_heads=raw_cfg.get("n_heads", 8),
+        n_kv_heads=raw_cfg.get("n_kv_heads", 4),
+        max_seq_len=raw_cfg.get("max_seq_len", 512),
+        dropout=0.0,
+        rope_theta=raw_cfg.get("rope_theta", 10000.0),
+        rope_scaling_factor=raw_cfg.get("rope_scaling_factor", 1.0),
+        sliding_window=raw_cfg.get("sliding_window", None),
+    )
+
+
 def export_to_hf(
     checkpoint_path: str,
     output_dir: str,
@@ -125,17 +142,7 @@ def export_to_hf(
     log.info("Loading checkpoint for HF export: %s", checkpoint_path)
 
     ckpt = torch.load(checkpoint_path, map_location="cpu")
-    raw_cfg = ckpt.get("config", {})
-    model_cfg = ModelConfig(
-        vocab_size=raw_cfg.get("vocab_size", 32000),
-        dim=raw_cfg.get("model_dim", 512),
-        n_layers=raw_cfg.get("n_layers", 8),
-        n_heads=raw_cfg.get("n_heads", 8),
-        n_kv_heads=raw_cfg.get("n_kv_heads", 4),
-        max_seq_len=raw_cfg.get("max_seq_len", 512),
-        dropout=0.0,
-        sliding_window=raw_cfg.get("sliding_window", None),
-    )
+    model_cfg = _build_model_config_from_ckpt(ckpt)
 
     # 1. Convert weights
     state_dict = ckpt["model_state_dict"]
@@ -197,17 +204,8 @@ def quantize_checkpoint(checkpoint_path: str, output_path: str) -> str:
     log.info("Loading checkpoint for quantization: %s", checkpoint_path)
 
     ckpt = torch.load(checkpoint_path, map_location="cpu")
-    raw_cfg = ckpt.get("config", {})
-    model_cfg = ModelConfig(
-        vocab_size=raw_cfg.get("vocab_size", 32000),
-        dim=raw_cfg.get("model_dim", 512),
-        n_layers=raw_cfg.get("n_layers", 8),
-        n_heads=raw_cfg.get("n_heads", 8),
-        n_kv_heads=raw_cfg.get("n_kv_heads", 4),
-        max_seq_len=raw_cfg.get("max_seq_len", 512),
-        dropout=0.0,
-        sliding_window=raw_cfg.get("sliding_window", None),
-    )
+    raw_cfg = ckpt.get("model_config") or ckpt.get("config") or {}
+    model_cfg = _build_model_config_from_ckpt(ckpt)
 
     model = IndicLLM(model_cfg)
     model.load_state_dict(ckpt["model_state_dict"], strict=False)
@@ -227,11 +225,12 @@ def quantize_checkpoint(checkpoint_path: str, output_path: str) -> str:
 
     orig_size = os.path.getsize(checkpoint_path) / (1024 * 1024)
     quant_size = os.path.getsize(output_path) / (1024 * 1024)
+    reduction_pct = 100.0 * (1.0 - quant_size / orig_size) if orig_size > 0 else 0.0
     log.info(
         "✓ Quantization complete: %.1f MB -> %.1f MB (%.1f%% reduction)",
         orig_size,
         quant_size,
-        100.0 * (1.0 - quant_size / orig_size),
+        reduction_pct,
     )
     return output_path
 

@@ -68,6 +68,10 @@ class LoRALinear(nn.Module):
         lora_dropout: float = 0.05,
     ):
         super().__init__()
+        if r < 1:
+            raise ValueError(f"LoRA rank r must be >= 1, got {r}")
+        if not (0.0 <= lora_dropout < 1.0):
+            raise ValueError(f"lora_dropout must be in [0.0, 1.0), got {lora_dropout}")
         self.base_layer = base_layer
         self.r = r
         self.lora_alpha = lora_alpha
@@ -210,8 +214,14 @@ def load_adapter(model: IndicLLM, adapter_dir: str) -> IndicLLM:
         mod_name, param_name = key.rsplit(".", 1)
         if mod_name in model_modules:
             mod = model_modules[mod_name]
+            if isinstance(mod, LoRALinear) and mod.merged:
+                mod.unmerge()
             if hasattr(mod, param_name):
                 param = getattr(mod, param_name)
+                if weight.shape != param.shape:
+                    raise ValueError(
+                        f"Shape mismatch for {key}: expected {tuple(param.shape)}, got {tuple(weight.shape)}"
+                    )
                 with torch.no_grad():
                     param.copy_(weight.to(param.device))
                 loaded_count += 1
