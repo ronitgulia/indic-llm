@@ -53,7 +53,8 @@ class IndicLLMClient:
         req = urllib.request.Request(url, data=body, headers=headers, method=method)
         try:
             with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+                raw = resp.read().decode("utf-8")
+                return json.loads(raw) if raw.strip() else {}
         except urllib.error.HTTPError as exc:
             raw_err = exc.read().decode("utf-8", errors="replace") if hasattr(exc, "read") else ""
             try:
@@ -66,6 +67,9 @@ class IndicLLMClient:
                 else str(err_payload.get("error") or exc.reason)
             )
             raise IndicAPIError(exc.code, msg, err_payload) from exc
+        except (urllib.error.URLError, TimeoutError) as exc:
+            reason = getattr(exc, "reason", str(exc))
+            raise IndicAPIError(0, f"Connection error: {reason}") from exc
 
     def health(self) -> Dict[str, Any]:
         """Check Web UI server health status (/api/health)."""
@@ -105,9 +109,11 @@ class IndicLLMClient:
     def completions(
         self,
         prompt: str,
+        model: Optional[str] = None,
         temperature: float = 0.8,
         max_tokens: int = 256,
         top_p: float = 0.92,
+        stop: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """Send raw completion request to OpenAI-compatible /v1/completions endpoint."""
         payload: Dict[str, Any] = {
@@ -116,6 +122,10 @@ class IndicLLMClient:
             "max_tokens": max_tokens,
             "top_p": top_p,
         }
+        if model:
+            payload["model"] = model
+        if stop:
+            payload["stop"] = stop
         return self._request_json("/v1/completions", method="POST", payload=payload)
 
     def generate(

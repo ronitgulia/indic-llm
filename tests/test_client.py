@@ -70,3 +70,24 @@ def test_client_http_error_wrapping(mock_urlopen):
         client.list_models()
     assert exc_info.value.status_code == 401
     assert "Unauthorized" in str(exc_info.value)
+
+
+@patch("urllib.request.urlopen")
+def test_client_wraps_url_error_and_supports_completion_options(mock_urlopen):
+    mock_urlopen.side_effect = urllib.error.URLError("connection refused")
+    client = IndicLLMClient("http://localhost:8000")
+    with pytest.raises(IndicAPIError) as exc_info:
+        client.health()
+    assert exc_info.value.status_code == 0
+    assert "Connection error" in str(exc_info.value)
+
+    mock_resp = MagicMock()
+    mock_resp.read.return_value = b'{"choices": [{"text": "ok"}]}'
+    mock_resp.__enter__.return_value = mock_resp
+    mock_urlopen.side_effect = None
+    mock_urlopen.return_value = mock_resp
+
+    client.completions("hello", model="indic-1", stop=["\n"])
+    sent_payload = json.loads(mock_urlopen.call_args[0][0].data.decode("utf-8"))
+    assert sent_payload["model"] == "indic-1"
+    assert sent_payload["stop"] == ["\n"]

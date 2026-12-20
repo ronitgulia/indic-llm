@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import sys
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -136,7 +137,7 @@ class IndicRequestHandler(BaseHTTPRequestHandler):
     """Handles HTTP requests for Indic LLM playground and REST endpoints."""
 
     def _send_json(self, status: int, data: dict[str, Any]):
-        body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        body = json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -213,11 +214,15 @@ class IndicRequestHandler(BaseHTTPRequestHandler):
             return
         prompt = raw_prompt.strip()
 
-        lang = str(payload.get("language", "hi"))
+        lang = str(payload.get("language") or "hi")
+        raw_temp = payload.get("temperature")
         try:
-            temp = float(payload.get("temperature", 0.7))
+            temp = 0.7 if raw_temp is None else float(raw_temp)
         except (TypeError, ValueError):
             self._send_json(400, {"error": "Invalid 'temperature' numeric value"})
+            return
+        if not math.isfinite(temp) or temp < 0.0:
+            self._send_json(400, {"error": "Invalid 'temperature' value: must be finite and >= 0"})
             return
 
         guardrails = bool(payload.get("enable_guardrails", True))
@@ -244,10 +249,14 @@ class IndicRequestHandler(BaseHTTPRequestHandler):
 
     def _handle_chat(self, payload: dict[str, Any]):
         messages = payload.get("messages", [])
-        if not isinstance(messages, list) or not messages:
-            self._send_json(400, {"error": "Missing 'messages' list"})
+        if not isinstance(messages, list) or not messages or not isinstance(messages[-1], dict):
+            self._send_json(400, {"error": "Missing or invalid 'messages' list"})
             return
-        last_msg = str(messages[-1].get("content", "")) if isinstance(messages[-1], dict) else ""
+        raw_last = messages[-1].get("content")
+        last_msg = "" if raw_last is None else (raw_last if isinstance(raw_last, str) else str(raw_last))
+        if not last_msg.strip():
+            self._send_json(400, {"error": "Last message 'content' must be non-empty"})
+            return
         res = _WEB_GUARDRAILS.process_input(last_msg)
         if not res.is_safe:
             self._send_json(400, {"error": "Blocked by safety guardrails", "reasons": res.flagged_reasons})
@@ -259,9 +268,13 @@ class IndicRequestHandler(BaseHTTPRequestHandler):
         })
 
     def _handle_transliterate(self, payload: dict[str, Any]):
-        text = str(payload.get("text", ""))
-        source = str(payload.get("source_script", "Latin"))
-        target = str(payload.get("target_script", "Devanagari"))
+        raw_text = payload.get("text")
+        if not isinstance(raw_text, str) or not raw_text.strip():
+            self._send_json(400, {"error": "Missing 'text' string field"})
+            return
+        text = raw_text
+        source = str(payload.get("source_script") or "Latin")
+        target = str(payload.get("target_script") or "Devanagari")
         transliterated = _WEB_TRANSLITERATOR.transliterate(text, source, target)
         self._send_json(200, {
             "source_text": text,

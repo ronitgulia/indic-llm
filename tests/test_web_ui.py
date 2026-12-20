@@ -101,3 +101,20 @@ def test_web_ui_guardrails_blocking_and_bad_headers():
     bad_len.headers["Content-Length"] = "abc"
     bad_len.do_POST()
     bad_len.send_response.assert_called_with(400)
+
+
+def test_web_ui_validates_temperature_chat_and_transliterate_inputs():
+    # Negative temperature rejected cleanly
+    neg_temp = _make_handler("POST", "/api/generate", {"prompt": "नमस्ते", "temperature": -0.5})
+    neg_temp.do_POST()
+    neg_temp.send_response.assert_called_with(400)
+
+    # Null content in chat rejected cleanly instead of stringifying None
+    null_chat = _make_handler("POST", "/api/chat", {"messages": [{"role": "user", "content": None}]})
+    null_chat.do_POST()
+    null_chat.send_response.assert_called_with(400)
+
+    # Missing text in transliterate rejected cleanly
+    bad_translit = _make_handler("POST", "/api/transliterate", {"target_script": "Devanagari"})
+    bad_translit.do_POST()
+    bad_translit.send_response.assert_called_with(400)
