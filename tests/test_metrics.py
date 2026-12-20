@@ -165,3 +165,21 @@ def test_http_health_and_metrics_endpoints():
         assert "indic_llm_requests_total" in out_metrics
     finally:
         serve.GLOBAL_ENGINE = orig_engine
+
+
+def test_prometheus_label_escaping_and_nan_guards():
+    counter = Counter("escaped_total", "Escaped labels")
+    counter.inc(1.0, labels={"msg": 'a "quoted"\nline\\end'})
+    rendered = "\n".join(counter.collect())
+    assert r'msg="a \"quoted\"\nline\\end"' in rendered
+
+    with pytest.raises(ValueError):
+        counter.inc(float("nan"))
+
+    gauge = Gauge("nan_gauge", "Gauge")
+    with pytest.raises(ValueError):
+        gauge.set(float("nan"))
+
+    hist = Histogram("nan_hist", "Hist")
+    with pytest.raises(ValueError):
+        hist.observe(float("nan"))

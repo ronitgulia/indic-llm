@@ -8,16 +8,22 @@ request latencies, token generation throughput, active streams, and errors.
 
 from __future__ import annotations
 
+import math
 import time
 from threading import Lock
 from typing import Dict, List, Optional, Sequence, Tuple
+
+
+def _escape_label_value(val: str) -> str:
+    """Escape backslashes, double quotes, and newlines per Prometheus text format."""
+    return val.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
 
 
 def _format_labels(labels: Optional[Dict[str, str]]) -> str:
     """Format dictionary labels into Prometheus label string."""
     if not labels:
         return ""
-    items = [f'{k}="{v}"' for k, v in sorted(labels.items())]
+    items = [f'{k}="{_escape_label_value(str(v))}"' for k, v in sorted(labels.items())]
     return "{" + ",".join(items) + "}"
 
 
@@ -31,8 +37,8 @@ class Counter:
         self._lock = Lock()
 
     def inc(self, amount: float = 1.0, labels: Optional[Dict[str, str]] = None) -> None:
-        if amount < 0:
-            raise ValueError("Counter increment amount must be non-negative")
+        if math.isnan(amount) or amount < 0:
+            raise ValueError("Counter increment amount must be a non-negative number")
         key = tuple(sorted(labels.items())) if labels else ()
         with self._lock:
             self._values[key] = self._values.get(key, 0.0) + amount
@@ -66,16 +72,22 @@ class Gauge:
         self._lock = Lock()
 
     def set(self, value: float, labels: Optional[Dict[str, str]] = None) -> None:
+        if math.isnan(value):
+            raise ValueError("Gauge value cannot be NaN")
         key = tuple(sorted(labels.items())) if labels else ()
         with self._lock:
             self._values[key] = float(value)
 
     def inc(self, amount: float = 1.0, labels: Optional[Dict[str, str]] = None) -> None:
+        if math.isnan(amount):
+            raise ValueError("Gauge increment cannot be NaN")
         key = tuple(sorted(labels.items())) if labels else ()
         with self._lock:
             self._values[key] = self._values.get(key, 0.0) + amount
 
     def dec(self, amount: float = 1.0, labels: Optional[Dict[str, str]] = None) -> None:
+        if math.isnan(amount):
+            raise ValueError("Gauge decrement cannot be NaN")
         key = tuple(sorted(labels.items())) if labels else ()
         with self._lock:
             self._values[key] = self._values.get(key, 0.0) - amount
@@ -114,6 +126,8 @@ class Histogram:
         self._lock = Lock()
 
     def observe(self, value: float, labels: Optional[Dict[str, str]] = None) -> None:
+        if math.isnan(value):
+            raise ValueError("Histogram observation cannot be NaN")
         key = tuple(sorted(labels.items())) if labels else ()
         with self._lock:
             self._counts[key] = self._counts.get(key, 0) + 1
