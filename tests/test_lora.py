@@ -13,6 +13,7 @@ import os
 import sys
 from pathlib import Path
 
+import pytest
 import torch
 import torch.nn as nn
 
@@ -195,3 +196,28 @@ def test_merge_and_unload():
         out_after, _ = fused_model(x)
 
     assert torch.allclose(out_before, out_after, atol=1e-5)
+
+
+def test_lora_validation_and_reload_unmerges(tmp_path: Path):
+    base = nn.Linear(16, 16, bias=False)
+    with pytest.raises(ValueError, match="rank"):
+        LoRALinear(base, r=0)
+    with pytest.raises(ValueError, match="lora_dropout"):
+        LoRALinear(base, r=2, lora_dropout=1.0)
+
+    cfg = ModelConfig(vocab_size=50, dim=16, n_layers=1, n_heads=2, n_kv_heads=2, max_seq_len=16)
+    model = apply_lora(IndicLLM(cfg), LoRAConfig(r=2, target_modules=["wq"]))
+    with torch.no_grad():
+        model.layers[0].attn.wq.lora_B.fill_(0.5)
+    adapter_dir = str(tmp_path / "adapter")
+    save_adapter(model, LoRAConfig(r=2, target_modules=["wq"]), adapter_dir)
+
+    # Merge before reloading; load_adapter must unmerge and reject mismatched ranks
+    model.layers[0].attn.wq.merge()
+    assert model.layers[0].attn.wq.merged is True
+    load_adapter(model, adapter_dir)
+    assert model.layers[0].attn.wq.merged is False
+
+    wrong_rank = apply_lora(IndicLLM(cfg), LoRAConfig(r=4, target_modules=["wq"]))
+    with pytest.raises(ValueError, match="Shape mismatch"):
+        load_adapter(wrong_rank, adapter_dir)

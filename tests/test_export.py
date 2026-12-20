@@ -15,7 +15,13 @@ import torch
 # Ensure src/ is importable
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from export import build_hf_config, convert_state_dict_to_hf, quantize_model
+from export import (
+    _build_model_config_from_ckpt,
+    build_hf_config,
+    convert_state_dict_to_hf,
+    export_to_hf,
+    quantize_model,
+)
 from model import IndicLLM, ModelConfig
 
 
@@ -64,3 +70,36 @@ def test_quantize_model():
     x = torch.randint(0, 100, (1, 8))
     logits, _ = quantized(x)
     assert logits.shape == (1, 8, 100)
+
+
+def test_export_to_hf_reads_model_config_and_dim(tmp_path: Path):
+    import json
+
+    cfg = ModelConfig(vocab_size=64, dim=32, n_layers=1, n_heads=2, n_kv_heads=2, max_seq_len=32, rope_theta=50000.0)
+    model = IndicLLM(cfg)
+    ckpt_path = tmp_path / "model.pt"
+    torch.save(
+        {
+            "step": 10,
+            "model_state_dict": model.state_dict(),
+            "model_config": {
+                "vocab_size": 64,
+                "dim": 32,
+                "n_layers": 1,
+                "n_heads": 2,
+                "n_kv_heads": 2,
+                "max_seq_len": 32,
+                "rope_theta": 50000.0,
+            },
+        },
+        ckpt_path,
+    )
+
+    reconstructed = _build_model_config_from_ckpt(torch.load(ckpt_path, map_location="cpu"))
+    assert reconstructed.dim == 32
+    assert reconstructed.rope_theta == 50000.0
+
+    out_dir = export_to_hf(str(ckpt_path), str(tmp_path / "hf_out"), tokenizer_path=None)
+    hf_cfg = json.loads((Path(out_dir) / "config.json").read_text(encoding="utf-8"))
+    assert hf_cfg["hidden_size"] == 32
+    assert hf_cfg["rope_theta"] == 50000.0
