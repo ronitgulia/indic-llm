@@ -126,3 +126,14 @@ def test_inference_engine_partial_token_stop_trimming(tiny_model, mock_tokenizer
     assert combined == "नमस्ते भारत"
     assert "<STOP>" not in combined
     assert "अतिरिक्त" not in combined
+
+
+def test_inference_engine_empty_prompt_with_negative_bos(tiny_model, mock_tokenizer):
+    mock_tokenizer.encode.return_value = []
+    mock_tokenizer.bos_id.return_value = -1
+    mock_tokenizer.decode.side_effect = None
+    mock_tokenizer.decode.return_value = "ok"
+
+    engine = InferenceEngine(tiny_model, mock_tokenizer, device=torch.device("cpu"))
+    text, _ = engine.generate("", GenerationConfig(max_new_tokens=2, temperature=0.0))
+    assert text == "okok"

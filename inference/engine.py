@@ -87,11 +87,13 @@ class InferenceEngine:
 
         input_ids = self.tokenizer.encode(prompt, out_type=int)
         if not input_ids:
-            input_ids = [self.tokenizer.bos_id()]
+            bos_id = self.tokenizer.bos_id()
+            input_ids = [bos_id if bos_id >= 0 else 0]
 
         # Truncate prompt if longer than model max sequence length
         if len(input_ids) >= self.model.config.max_seq_len:
-            input_ids = input_ids[-self.model.config.max_seq_len + 1 :]
+            max_keep = max(1, self.model.config.max_seq_len - 1)
+            input_ids = input_ids[-max_keep:]
 
         tokens = torch.tensor([input_ids], dtype=torch.long, device=self.device)
         generated_ids: List[int] = []
@@ -157,10 +159,14 @@ class InferenceEngine:
                     )
                     scaled_logits[indices_to_remove] = float("-inf")
 
-                # Sample next token
+                # Sample next token (fallback to argmax if distribution is degenerate)
                 probs = F.softmax(scaled_logits, dim=-1)
-                next_token_tensor = torch.multinomial(probs, num_samples=1)
-                next_token_id = next_token_tensor.item()
+                if torch.isnan(probs).any() or float(probs.sum().item()) <= 0.0:
+                    next_token_id = int(torch.argmax(curr_logits, dim=-1).item())
+                    next_token_tensor = torch.tensor([[next_token_id]], dtype=torch.long, device=self.device)
+                else:
+                    next_token_tensor = torch.multinomial(probs, num_samples=1)
+                    next_token_id = next_token_tensor.item()
 
             if next_token_id == eos_id:
                 break

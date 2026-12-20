@@ -88,3 +88,9 @@ def test_enforce_json_format_directive():
     is_json_def, prompt_def = enforce_json_format(payload_default, "Tell me a fact")
     assert is_json_def is False
     assert prompt_def == "Tell me a fact"
+
+
+def test_clean_or_repair_drops_stray_closing_braces():
+    raw_extra_brace = '{"status": "ok", "items": [1, 2]}}'
+    repaired = JSONConstrainedDecoder.clean_or_repair_json(raw_extra_brace)
+    assert json.loads(repaired) == {"status": "ok", "items": [1, 2]}

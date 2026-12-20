@@ -138,24 +138,35 @@ class JSONConstrainedDecoder:
         repaired_chars: List[str] = []
 
         for char in text:
-            repaired_chars.append(char)
             if escaped:
+                repaired_chars.append(char)
                 escaped = False
                 continue
             if char == "\\" and in_string:
+                repaired_chars.append(char)
                 escaped = True
                 continue
             if char == '"':
+                repaired_chars.append(char)
                 in_string = not in_string
                 continue
             if in_string:
+                repaired_chars.append(char)
                 continue
 
             if char in ("{", "["):
                 stack.append(char)
-            elif char in ("}", "]"):
-                if stack:
+                repaired_chars.append(char)
+            elif char == "}":
+                if stack and stack[-1] == "{":
                     stack.pop()
+                    repaired_chars.append(char)
+            elif char == "]":
+                if stack and stack[-1] == "[":
+                    stack.pop()
+                    repaired_chars.append(char)
+            else:
+                repaired_chars.append(char)
 
         # If inside an open string, close it
         if in_string:
