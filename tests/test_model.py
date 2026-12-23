@@ -193,3 +193,24 @@ def test_kv_cache_equivalence(tiny_config: ModelConfig):
             f"KV-cache mismatch at step {step_idx}: "
             f"max diff = {(step_cached - step_full).abs().max().item()}"
         )
+
+
+def test_model_config_and_kv_cache_bounds_validation():
+    with pytest.raises(ValueError, match="divisible"):
+        ModelConfig(dim=30, n_heads=4, n_kv_heads=2)
+    with pytest.raises(ValueError, match="n_kv_heads"):
+        ModelConfig(dim=32, n_heads=4, n_kv_heads=3)
+
+    cfg = ModelConfig(vocab_size=32, dim=16, n_layers=1, n_heads=2, n_kv_heads=2, max_seq_len=8, dropout=0.0)
+    model = IndicLLM(cfg)
+    model.init_kv_cache(max_batch_size=1)
+
+    kv_cache = model.layers[0].attn.kv_cache
+    assert kv_cache is not None
+    with pytest.raises(ValueError, match="out of bounds"):
+        kv_cache.update(torch.zeros(1, 2, 2, 8), torch.zeros(1, 2, 2, 8), start_pos=7)
+
+    # Greedy generation exceeding max_seq_len stops cleanly without crashing
+    long_prompt = torch.randint(1, 32, (1, 12))
+    out = model.generate(long_prompt, max_new_tokens=10, temperature=0.0, use_kv_cache=True)
+    assert out.shape[1] <= cfg.max_seq_len
