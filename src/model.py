@@ -56,6 +56,18 @@ class ModelConfig:
     # Set rope_scaling_factor > 1.0 to extend effective context length
     rope_scaling_factor: float = 1.0
 
+    def __post_init__(self) -> None:
+        if self.dim <= 0 or self.n_heads <= 0 or self.n_kv_heads <= 0:
+            raise ValueError("dim, n_heads, and n_kv_heads must be positive")
+        if self.dim % self.n_heads != 0:
+            raise ValueError(f"dim ({self.dim}) must be divisible by n_heads ({self.n_heads})")
+        if self.n_heads % self.n_kv_heads != 0:
+            raise ValueError(
+                f"n_heads ({self.n_heads}) must be divisible by n_kv_heads ({self.n_kv_heads})"
+            )
+        if self.max_seq_len <= 0:
+            raise ValueError(f"max_seq_len must be positive, got {self.max_seq_len}")
+
     @property
     def head_dim(self) -> int:
         return self.dim // self.n_heads
@@ -196,6 +208,14 @@ class KVCache(nn.Module):
         (k_full, v_full) accumulated up to start_pos + T_new.
         """
         T_new = k.shape[1]
+        if k.shape[0] > self.k_cache.shape[0]:
+            raise ValueError(
+                f"Batch size {k.shape[0]} exceeds KV cache capacity {self.k_cache.shape[0]}"
+            )
+        if start_pos < 0 or start_pos + T_new > self.k_cache.shape[1]:
+            raise ValueError(
+                f"KV cache position [{start_pos}, {start_pos + T_new}) out of bounds for max_seq_len={self.k_cache.shape[1]}"
+            )
         self.k_cache[: k.shape[0], start_pos : start_pos + T_new] = k
         self.v_cache[: v.shape[0], start_pos : start_pos + T_new] = v
         self.seq_len = start_pos + T_new
@@ -608,6 +628,9 @@ class IndicLLM(nn.Module):
         self.eval()
 
         if use_kv_cache:
+            if tokens.shape[1] >= self.config.max_seq_len:
+                keep = max(1, self.config.max_seq_len - 1)
+                tokens = tokens[:, -keep:]
             self.init_kv_cache(max_batch_size=tokens.shape[0])
             self.reset_kv_cache()
 
@@ -622,6 +645,8 @@ class IndicLLM(nn.Module):
 
         for i in range(max_new_tokens):
             if use_kv_cache:
+                if start_pos + i >= self.config.max_seq_len:
+                    break
                 # Decode: feed only the last token
                 ctx = tokens[:, -1:]
                 logits, _ = self(ctx, start_pos=start_pos + i)
@@ -633,32 +658,40 @@ class IndicLLM(nn.Module):
                 )
                 logits, _ = self(ctx, start_pos=0)
 
-            next_logits = logits[:, -1, :] / max(temperature, 1e-8)
+            next_logits = logits[:, -1, :].clone()
 
             # Repetition penalty
             if repetition_penalty != 1.0:
+                vocab_size = next_logits.shape[-1]
                 for b in range(tokens.shape[0]):
                     for token_id in set(tokens[b].tolist()):
-                        if next_logits[b, token_id] < 0:
-                            next_logits[b, token_id] *= repetition_penalty
-                        else:
-                            next_logits[b, token_id] /= repetition_penalty
+                        if 0 <= token_id < vocab_size:
+                            if next_logits[b, token_id] < 0:
+                                next_logits[b, token_id] *= repetition_penalty
+                            else:
+                                next_logits[b, token_id] /= repetition_penalty
 
-            # Top-k filtering
-            if top_k > 0:
-                v, _ = torch.topk(next_logits, min(top_k, next_logits.size(-1)))
-                next_logits[next_logits < v[:, [-1]]] = float("-inf")
+            if temperature <= 1e-5:
+                next_token = torch.argmax(next_logits, dim=-1, keepdim=True)
+            else:
+                next_logits = next_logits / temperature
 
-            # Top-p (nucleus) filtering
-            if top_p < 1.0:
-                sorted_logits, sorted_idx = torch.sort(next_logits, descending=True)
-                cum_probs = torch.cumsum(F.softmax(sorted_logits, dim=-1), dim=-1)
-                remove = cum_probs - F.softmax(sorted_logits, dim=-1) > top_p
-                sorted_logits[remove] = float("-inf")
-                next_logits.scatter_(1, sorted_idx, sorted_logits)
+                # Top-k filtering
+                if top_k > 0:
+                    v, _ = torch.topk(next_logits, min(top_k, next_logits.size(-1)))
+                    next_logits[next_logits < v[:, [-1]]] = float("-inf")
 
-            probs = F.softmax(next_logits, dim=-1)
-            next_token = torch.multinomial(probs, num_samples=1)  # (B, 1)
+                # Top-p (nucleus) filtering
+                if top_p < 1.0:
+                    sorted_logits, sorted_idx = torch.sort(next_logits, descending=True)
+                    cum_probs = torch.cumsum(F.softmax(sorted_logits, dim=-1), dim=-1)
+                    remove = cum_probs - F.softmax(sorted_logits, dim=-1) > top_p
+                    sorted_logits[remove] = float("-inf")
+                    next_logits.scatter_(1, sorted_idx, sorted_logits)
+
+                probs = F.softmax(next_logits, dim=-1)
+                next_token = torch.multinomial(probs, num_samples=1)  # (B, 1)
+
             tokens = torch.cat([tokens, next_token], dim=1)
 
             if eos_id is not None and (next_token == eos_id).all():
