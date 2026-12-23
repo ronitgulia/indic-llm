@@ -265,6 +265,8 @@ def dpo_loss(
     chosen_rewards        : (B,) implicit reward for chosen response
     rejected_rewards      : (B,) implicit reward for rejected response
     """
+    if beta <= 0.0:
+        raise ValueError(f"beta must be > 0.0, got {beta}")
     if not 0.0 <= label_smoothing < 0.5:
         raise ValueError(f"label_smoothing must be in [0.0, 0.5), got {label_smoothing}")
 
@@ -363,8 +365,13 @@ class DPOConfig:
         for section in ("model", "dpo", "data", "training", "checkpointing"):
             flat.update(raw.get(section, {}))
 
+        key_map = {
+            "dim": "model_dim",
+            "lr": "learning_rate",
+        }
+        mapped = {key_map.get(k, k): v for k, v in flat.items()}
         valid_fields = {f for f in cls.__dataclass_fields__}
-        filtered = {k: v for k, v in flat.items() if k in valid_fields}
+        filtered = {k: v for k, v in mapped.items() if k in valid_fields}
         return cls(**filtered)
 
 
@@ -416,10 +423,10 @@ class DPOTrainer:
     def _load_or_build_model(self) -> IndicLLM:
         if self.cfg.base_checkpoint and os.path.exists(self.cfg.base_checkpoint):
             ckpt = torch.load(self.cfg.base_checkpoint, map_location=self.device)
-            raw_cfg = ckpt.get("config", {})
+            raw_cfg = ckpt.get("model_config") or ckpt.get("config") or {}
             model_cfg = ModelConfig(
                 vocab_size=raw_cfg.get("vocab_size", self.cfg.vocab_size),
-                dim=raw_cfg.get("model_dim", self.cfg.model_dim),
+                dim=raw_cfg.get("model_dim", raw_cfg.get("dim", self.cfg.model_dim)),
                 n_layers=raw_cfg.get("n_layers", self.cfg.n_layers),
                 n_heads=raw_cfg.get("n_heads", self.cfg.n_heads),
                 n_kv_heads=raw_cfg.get("n_kv_heads", self.cfg.n_kv_heads),
@@ -601,6 +608,7 @@ class DPOTrainer:
                 val_margin: Optional[float] = None
                 if step % cfg.eval_every == 0 or step == cfg.max_steps:
                     val_loss, val_margin, val_acc = self.evaluate()
+                    self._best_margin = max(self._best_margin, val_margin)
                     log.info(
                         "  [Validation] step %d: loss=%.4f | margin=%.4f | accuracy=%.1f%%",
                         step,
@@ -610,6 +618,9 @@ class DPOTrainer:
                     )
 
                 if (cfg.save_every > 0 and step % cfg.save_every == 0) or step == cfg.max_steps:
+                    if val_margin is None:
+                        _, val_margin, _ = self.evaluate()
+                        self._best_margin = max(self._best_margin, val_margin)
                     self.save_checkpoint(step, val_margin=val_margin)
 
         log.info("DPO alignment completed in %.1f minutes", (time.time() - t_start) / 60.0)
