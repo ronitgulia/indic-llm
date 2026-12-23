@@ -260,3 +260,21 @@ def test_dpo_trainer_ref_parity_and_smoke_train(tmp_path: Path):
     trainer.train()
     ckpt_file = out_dir / "dpo_step_00002.pt"
     assert ckpt_file.exists()
+    assert trainer._best_margin > float("-inf")
+
+
+def test_dpo_config_from_yaml_and_beta_validation(tmp_path: Path):
+    yaml_file = tmp_path / "dpo.yaml"
+    yaml_file.write_text(
+        "model:\n  dim: 256\n  n_layers: 4\ndpo:\n  lr: 2.0e-5\n  beta: 0.2\n",
+        encoding="utf-8",
+    )
+    cfg = DPOConfig.from_yaml(str(yaml_file))
+    assert cfg.model_dim == 256
+    assert cfg.learning_rate == 2e-5
+    assert cfg.n_layers == 4
+    assert cfg.beta == 0.2
+
+    t = torch.tensor([-1.0])
+    with pytest.raises(ValueError, match="beta"):
+        dpo_loss(t, t, t, t, beta=0.0)
