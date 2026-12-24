@@ -34,6 +34,7 @@ import argparse
 import hashlib
 import json
 import logging
+import os
 import re
 import unicodedata
 from dataclasses import dataclass
@@ -291,9 +292,11 @@ def _extract_parallel(obj: dict) -> Optional[str]:
     Extract text from IITB parallel ``{"translation": {"hi": ..., "en": ...}}`` records.
     Returns the Hindi side (or Hindi + English concatenated if both present).
     """
-    tr = obj.get("translation", {})
-    hi = tr.get("hi", "").strip()
-    en = tr.get("en", "").strip()
+    tr = obj.get("translation")
+    if not isinstance(tr, dict):
+        return None
+    hi = (tr.get("hi") or "").strip()
+    en = (tr.get("en") or "").strip()
     if not hi:
         return None
     return f"{hi} {en}".strip() if en else hi
@@ -306,11 +309,15 @@ def _extract_instruct(obj: dict) -> Optional[str]:
     and {"messages": [{"role": "user"|"assistant", "content": "..."}]}.
     Returns a formatted [INST] ... [/INST] string.
     """
-    # 1. Direct instruction/output schema
+    # 1. Direct instruction/output schema (optionally with Alpaca 'input')
     inst = obj.get("instruction") or obj.get("prompt")
     out = obj.get("output") or obj.get("response") or obj.get("completion")
     if inst and out:
-        return f"[INST] {str(inst).strip()} [/INST] {str(out).strip()}"
+        inst_str = str(inst).strip()
+        extra_input = (obj.get("input") or "") if isinstance(obj.get("input"), str) else str(obj.get("input") or "")
+        if extra_input.strip():
+            inst_str = f"{inst_str}\n\n{extra_input.strip()}"
+        return f"[INST] {inst_str} [/INST] {str(out).strip()}"
 
     # 2. Conversational messages schema
     messages = obj.get("messages") or obj.get("conversations") or []
@@ -318,8 +325,11 @@ def _extract_instruct(obj: dict) -> Optional[str]:
         user_msg = ""
         assistant_msg = ""
         for msg in messages:
+            if not isinstance(msg, dict):
+                continue
             role = msg.get("role", "")
-            content = msg.get("content", "").strip()
+            raw_content = msg.get("content")
+            content = raw_content.strip() if isinstance(raw_content, str) else str(raw_content or "").strip()
             if role in ("user", "human"):
                 user_msg = content
             elif role in ("assistant", "gpt", "bot"):
@@ -370,59 +380,71 @@ def clean_corpus(
     extractor = _SCHEMA_EXTRACTORS[schema]
     cleaner = cleaner or IndicTextCleaner()
 
-    input_path = Path(input_path)
-    output_path = Path(output_path)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
+    in_path = Path(input_path)
+    if not in_path.is_file():
+        raise FileNotFoundError(f"Input corpus not found: {in_path}")
+    out_path = Path(output_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
 
-    log.info("Cleaning: %s (schema=%s)", input_path.name, schema)
+    log.info("Cleaning: %s (schema=%s)", in_path.name, schema)
     n_in = n_out = 0
 
-    with input_path.open("r", encoding="utf-8") as fin, \
-         output_path.open("w", encoding="utf-8") as fout:
+    try:
+        with in_path.open("r", encoding="utf-8") as fin, \
+             tmp_path.open("w", encoding="utf-8") as fout:
 
-        for raw_line in fin:
-            n_in += 1
-            try:
-                obj = json.loads(raw_line)
+            for raw_line in fin:
+                n_in += 1
+                try:
+                    obj = json.loads(raw_line)
 
-                # Write cleaned record preserving schema key without double-counting stats
-                if schema == "sangraha":
-                    raw_text = extractor(obj)
-                    if raw_text is None:
-                        continue
-                    clean_text = cleaner.clean(raw_text)
-                    if clean_text is None:
-                        continue
-                    record = {"text": clean_text}
-                elif schema == "parallel":
-                    tr = obj.get("translation", {})
-                    hi_raw = tr.get("hi", "")
-                    if not hi_raw:
-                        continue
-                    hi_clean = cleaner.clean(hi_raw)
-                    if hi_clean is None:
-                        continue
-                    en_clean = strip_noise(normalize_unicode(tr.get("en", "")))
-                    record = {"hi": hi_clean, "en": en_clean}
-                else:  # instruct
-                    raw_text = extractor(obj)
-                    if raw_text is None:
-                        continue
-                    clean_text = cleaner.clean(raw_text)
-                    if clean_text is None:
-                        continue
-                    parts = clean_text.split("[/INST]", 1)
-                    instr = parts[0].replace("[INST]", "").strip()
-                    out_text = parts[1].strip() if len(parts) > 1 else ""
-                    if not instr or not out_text:
-                        continue
-                    record = {"instruction": instr, "output": out_text}
+                    # Write cleaned record preserving schema key without double-counting stats
+                    if schema == "sangraha":
+                        raw_text = extractor(obj)
+                        if raw_text is None:
+                            continue
+                        clean_text = cleaner.clean(raw_text)
+                        if clean_text is None:
+                            continue
+                        record = {"text": clean_text}
+                    elif schema == "parallel":
+                        tr = obj.get("translation")
+                        if not isinstance(tr, dict):
+                            continue
+                        hi_raw = tr.get("hi") or ""
+                        if not hi_raw:
+                            continue
+                        hi_clean = cleaner.clean(hi_raw)
+                        if hi_clean is None:
+                            continue
+                        en_clean = strip_noise(normalize_unicode(tr.get("en") or ""))
+                        record = {"hi": hi_clean, "en": en_clean}
+                    else:  # instruct
+                        raw_text = extractor(obj)
+                        if raw_text is None:
+                            continue
+                        clean_text = cleaner.clean(raw_text)
+                        if clean_text is None:
+                            continue
+                        parts = clean_text.split("[/INST]", 1)
+                        instr = parts[0].replace("[INST]", "").strip()
+                        out_text = parts[1].strip() if len(parts) > 1 else ""
+                        if not instr or not out_text:
+                            continue
+                        record = {"instruction": instr, "output": out_text}
 
-                fout.write(json.dumps(record, ensure_ascii=False) + "\n")
-                n_out += 1
+                    fout.write(json.dumps(record, ensure_ascii=False) + "\n")
+                    n_out += 1
 
-            except Exception:
-                continue
+                except Exception:
+                    continue
+
+        os.replace(tmp_path, out_path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
 
     log.info("  → %d / %d records retained (%.1f%%)", n_out, n_in, 100.0 * n_out / max(1, n_in))
     cleaner.log_stats()
