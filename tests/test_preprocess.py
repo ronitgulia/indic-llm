@@ -14,6 +14,8 @@ import sys
 import unicodedata
 from pathlib import Path
 
+import pytest
+
 # Ensure src/ is importable
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
@@ -22,6 +24,7 @@ from preprocess import (
     QualityConfig,
     QualityFilter,
     _extract_instruct,
+    _extract_parallel,
     clean_corpus,
     indic_char_count,
     normalize_unicode,
@@ -163,3 +166,31 @@ def test_clean_corpus_parallel_stats_and_dedup(tmp_path: Path):
     assert cleaner.n_passed == 1
     assert cleaner.n_duplicate == 1
     assert cleaner.n_too_short == 1
+
+
+def test_preprocess_null_fields_alpaca_input_and_atomic_write(tmp_path: Path):
+    assert _extract_parallel({"translation": None}) is None
+    assert _extract_parallel({"translation": {"hi": None, "en": None}}) is None
+    assert _extract_instruct({"messages": [{"role": "user", "content": None}]}) is None
+
+    alpaca = _extract_instruct({"instruction": "अनुवाद करें", "input": "नमस्ते", "output": "Hello"})
+    assert alpaca == "[INST] अनुवाद करें\n\nनमस्ते [/INST] Hello"
+
+    with pytest.raises(FileNotFoundError):
+        clean_corpus(str(tmp_path / "missing.jsonl"), str(tmp_path / "out.jsonl"), schema="sangraha")
+
+    in_file = tmp_path / "sangraha.jsonl"
+    out_file = tmp_path / "sangraha_clean.jsonl"
+    in_file.write_text(
+        json.dumps({"text": "भारत एक विशाल और सुंदर देश है।"}, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    summary = clean_corpus(
+        str(in_file),
+        str(out_file),
+        schema="sangraha",
+        cleaner=IndicTextCleaner(QualityConfig(min_chars=10, min_hindi_chars=5)),
+    )
+    assert summary["n_out"] == 1
+    assert out_file.exists()
+    assert not out_file.with_suffix(".jsonl.tmp").exists()
