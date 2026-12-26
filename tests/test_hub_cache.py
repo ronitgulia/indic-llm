@@ -59,3 +59,28 @@ def test_verify_checksum_edge_cases(tmp_path: Path):
     # Corrupt / mismatch hash
     wrong_hash = hashlib.sha256(b"Tampered data").hexdigest()
     assert not verify_checksum(str(sample_path), wrong_hash)
+    assert not verify_checksum(str(sample_path), "")
+    assert not verify_checksum(str(sample_path), "   ")
+
+
+def test_hub_get_list_and_remove(tmp_path: Path):
+    hub = CheckpointHub(cache_dir=str(tmp_path / "hub"))
+    card = ModelCard(
+        model_name="indic-tiny",
+        version="0.1.0",
+        architecture="LLaMA-2",
+        vocab_size=32000,
+        dim=256,
+        layers=4,
+        heads=4,
+        context_length=512,
+        parameters_million=12.0,
+        sha256="deadbeef",
+    )
+    hub.register(card)
+    assert hub.list_models() == ["indic-tiny"]
+    assert hub.get("indic-tiny") == card
+    assert hub.get("missing") is None
+    assert hub.remove("indic-tiny") is True
+    assert hub.remove("indic-tiny") is False
+    assert hub.list_models() == []

@@ -15,7 +15,7 @@ import logging
 import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 log = logging.getLogger("hub")
 
@@ -37,13 +37,13 @@ class ModelCard:
 
 
 def verify_checksum(file_path: str, expected_sha256: str) -> bool:
-    if not os.path.isfile(file_path):
+    if not expected_sha256 or not expected_sha256.strip() or not os.path.isfile(file_path):
         return False
     sha = hashlib.sha256()
     with open(file_path, "rb") as f:
         while chunk := f.read(1024 * 1024):
             sha.update(chunk)
-    return sha.hexdigest().lower() == expected_sha256.lower()
+    return sha.hexdigest().lower() == expected_sha256.strip().lower()
 
 
 class CheckpointHub:
@@ -64,8 +64,34 @@ class CheckpointHub:
             except Exception as e:
                 log.warning("Could not read registry: %s", e)
 
+    def _save_registry(self) -> None:
+        tmp_file = self.registry_file.with_suffix(".json.tmp")
+        try:
+            with open(tmp_file, "w", encoding="utf-8") as f:
+                json.dump({k: asdict(v) for k, v in self.registry.items()}, f, indent=2)
+            os.replace(tmp_file, self.registry_file)
+        except Exception:
+            if tmp_file.exists():
+                tmp_file.unlink()
+            raise
+
     def register(self, card: ModelCard) -> None:
         self.registry[card.model_name] = card
-        with open(self.registry_file, "w", encoding="utf-8") as f:
-            json.dump({k: asdict(v) for k, v in self.registry.items()}, f, indent=2)
+        self._save_registry()
         log.info("Registered model card: %s (v%s)", card.model_name, card.version)
+
+    def get(self, model_name: str) -> Optional[ModelCard]:
+        """Return registered ModelCard by name, or None if missing."""
+        return self.registry.get(model_name)
+
+    def list_models(self) -> List[str]:
+        """Return sorted list of registered model names."""
+        return sorted(self.registry.keys())
+
+    def remove(self, model_name: str) -> bool:
+        """Remove a model card from the registry and persist atomically."""
+        if model_name not in self.registry:
+            return False
+        del self.registry[model_name]
+        self._save_registry()
+        return True
