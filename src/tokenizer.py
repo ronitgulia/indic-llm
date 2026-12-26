@@ -196,11 +196,12 @@ class IndicTokenizer:
         encoded = [self.encode(t, add_bos=add_bos, add_eos=add_eos) for t in texts]
 
         if pad_to_length is not None:
+            effective_pad_id = self.pad_id if self.pad_id >= 0 else 0
             result: List[List[int]] = []
             for seq in encoded:
                 if truncate:
                     seq = seq[:pad_to_length]
-                seq = seq + [self.pad_id] * max(0, pad_to_length - len(seq))
+                seq = seq + [effective_pad_id] * max(0, pad_to_length - len(seq))
                 result.append(seq)
             return result
 
@@ -257,12 +258,22 @@ def _collect_training_corpus(data_dir: Path, output_path: Path, max_lines: int =
                         break
                     try:
                         obj = json.loads(raw_line)
-                        if "text" in obj:
+                        text = ""
+                        if isinstance(obj.get("text"), str):
                             text = obj["text"]
-                        elif "hi" in obj:
+                        elif isinstance(obj.get("translation"), dict):
+                            tr = obj["translation"]
+                            text = f"{tr.get('hi') or ''} {tr.get('en') or ''}".strip()
+                        elif isinstance(obj.get("hi"), str):
                             text = obj["hi"]
-                        elif "instruction" in obj:
-                            text = f"{obj['instruction']} {obj.get('output', '')}"
+                        elif isinstance(obj.get("instruction"), str):
+                            text = f"{obj['instruction']} {obj.get('output') or ''}"
+                        elif isinstance(obj.get("messages"), list):
+                            text = " ".join(
+                                str(m.get("content") or "")
+                                for m in obj["messages"]
+                                if isinstance(m, dict) and m.get("content")
+                            )
                         else:
                             continue
 

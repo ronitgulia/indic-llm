@@ -17,7 +17,7 @@ import pytest
 # Ensure src/ is importable
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from tokenizer import IndicTokenizer
+from tokenizer import IndicTokenizer, _collect_training_corpus
 
 MODEL_PATH = "data/tokenizer/indic_spm.model"
 
@@ -97,3 +97,29 @@ def test_batch_encode(active_tokenizer_path: str):
     assert len(encoded[1]) == 16
     # Shorter sequence has padding token (0)
     assert encoded[0][-1] == tok.pad_id
+
+
+def test_encode_batch_negative_pad_id_fallback_and_corpus_collection(active_tokenizer_path: str, tmp_path: Path):
+    import json
+
+    tok = IndicTokenizer(active_tokenizer_path)
+    tok.pad_id = -1
+    encoded = tok.encode_batch(["नमस्ते"], pad_to_length=12)
+    assert len(encoded[0]) == 12
+    assert all(tid >= 0 for tid in encoded[0])
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    jsonl_file = data_dir / "mixed.jsonl"
+    jsonl_file.write_text(
+        "\n".join([
+            json.dumps({"text": None}),
+            json.dumps({"translation": {"hi": "भारत एक विशाल देश है।", "en": "India is vast."}}, ensure_ascii=False),
+            json.dumps({"messages": [{"role": "user", "content": "आप कैसे हैं आज?"}]}, ensure_ascii=False),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    out_txt = tmp_path / "corpus.txt"
+    _collect_training_corpus(data_dir, out_txt)
+    lines = out_txt.read_text(encoding="utf-8").strip().splitlines()
+    assert len(lines) == 2
