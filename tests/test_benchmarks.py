@@ -150,3 +150,5 @@ def test_chrf_short_strings_and_validation():
 def test_token_accuracy_mismatch_raises():
     with pytest.raises(ValueError, match="Length mismatch"):
         token_accuracy([[1, 2]], [[1, 2], [3, 4]])
+    with pytest.raises(ValueError, match="Sequence length mismatch"):
+        token_accuracy([[1, 2, 3]], [[1, 2]])

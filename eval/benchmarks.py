@@ -244,7 +244,11 @@ def token_accuracy(
     correct = 0
     total = 0
 
-    for ref_seq, pred_seq in zip(references, predictions):
+    for idx, (ref_seq, pred_seq) in enumerate(zip(references, predictions)):
+        if len(ref_seq) != len(pred_seq):
+            raise ValueError(
+                f"Sequence length mismatch at index {idx}: {len(ref_seq)} reference tokens vs {len(pred_seq)} predicted tokens"
+            )
         for ref_tok, pred_tok in zip(ref_seq, pred_seq):
             if ref_tok == ignore_id:
                 continue
