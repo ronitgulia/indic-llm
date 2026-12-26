@@ -34,8 +34,10 @@ def inspect_fields(
     """
     if limit <= 0:
         raise ValueError(f"limit must be >= 1, got {limit}")
+    if truncate_chars <= 0:
+        raise ValueError(f"truncate_chars must be >= 1, got {truncate_chars}")
 
-    if not os.path.exists(file_path):
+    if not os.path.isfile(file_path):
         print(f"Error: dataset file not found: {file_path}", file=sys.stderr)
         return []
 
@@ -94,6 +96,9 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.limit <= 0:
         print(f"Error: --limit must be positive, got {args.limit}", file=sys.stderr)
+        return 1
+    if args.truncate <= 0:
+        print(f"Error: --truncate must be positive, got {args.truncate}", file=sys.stderr)
         return 1
 
     results = inspect_fields(args.input, limit=args.limit, truncate_chars=args.truncate)

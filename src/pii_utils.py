@@ -18,6 +18,8 @@ except ImportError:
 
 def hash_pii_value(value: str, salt: str = "", length: int = 12) -> str:
     """Create a deterministic, non-reversible SHA-256 pseudonym token for logging."""
+    if length < 1:
+        raise ValueError(f"length must be >= 1, got {length}")
     digest = hashlib.sha256(f"{salt}:{value}".encode("utf-8")).hexdigest()
     return f"pii_{digest[:length]}"
 
@@ -51,6 +53,8 @@ def redact_dict_fields(
             return masked
         if isinstance(obj, list):
             return [_walk(item) for item in obj]
+        if isinstance(obj, tuple):
+            return tuple(_walk(item) for item in obj)
         if isinstance(obj, dict):
             return {k: _walk(v) for k, v in obj.items()}
         return obj

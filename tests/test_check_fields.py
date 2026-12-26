@@ -57,3 +57,13 @@ def test_inspect_fields_handles_malformed_and_blank_lines(tmp_path: Path):
     assert len(samples) == 1
     assert samples[0]["instruction"] == "प्रश्न"
 
+
+def test_inspect_fields_rejects_directory_and_nonpositive_truncate(tmp_path: Path):
+    import pytest
+
+    assert inspect_fields(str(tmp_path)) == []
+    assert main(["--input", str(tmp_path)]) == 1
+    assert main(["--input", str(tmp_path / "x.jsonl"), "--truncate", "0"]) == 1
+    with pytest.raises(ValueError, match="truncate_chars"):
+        inspect_fields(str(tmp_path / "x.jsonl"), truncate_chars=0)
+

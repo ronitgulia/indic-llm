@@ -93,3 +93,16 @@ def test_safety_middleware_preserves_metadata_and_handles_null_content():
     assert verdict.allowed is True
     assert verdict.sanitized_messages[0]["content"] == ""
     assert verdict.sanitized_messages[0]["name"] == "helper"
+
+
+def test_pii_utils_tuple_redaction_and_length_validation():
+    import pytest
+
+    with pytest.raises(ValueError, match="length"):
+        hash_pii_value("9876543210", length=0)
+
+    redacted, count = redact_dict_fields({"contacts": ("test@example.com", "9876543210")})
+    assert count == 2
+    assert isinstance(redacted["contacts"], tuple)
+    assert redacted["contacts"][0] == "[ईमेल]"
+    assert redacted["contacts"][1] == "[फोन नंबर]"
