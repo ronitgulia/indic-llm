@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import random
 import re
 from dataclasses import asdict, dataclass, field
@@ -141,17 +142,19 @@ class SyntheticDataGenerator:
         max_ngram_repetition: float = 0.35,
     ) -> tuple[bool, str]:
         """Validate sample length, script presence, and repetitive patterns."""
-        if len(instruction) < min_inst_len:
+        inst_clean = instruction.strip()
+        resp_clean = response.strip()
+        if len(inst_clean) < min_inst_len:
             return False, "Instruction too short"
-        if len(instruction) > max_inst_len:
+        if len(inst_clean) > max_inst_len:
             return False, "Instruction exceeds maximum length"
-        if len(response) < min_resp_len:
+        if len(resp_clean) < min_resp_len:
             return False, "Response too short"
-        if len(response) > max_resp_len:
+        if len(resp_clean) > max_resp_len:
             return False, "Response exceeds maximum length"
 
         # Check for repetitive 3-grams
-        words = response.split()
+        words = resp_clean.split()
         if len(words) >= 6:
             trigrams = [tuple(words[i:i + 3]) for i in range(len(words) - 2)]
             unique_ratio = len(set(trigrams)) / len(trigrams)
@@ -166,6 +169,10 @@ class SyntheticDataGenerator:
         target_languages: list[str] | None = None,
     ) -> list[SyntheticSample]:
         """Generate a batch of high-quality synthetic instruction-response samples."""
+        if count < 0:
+            raise ValueError(f"count must be >= 0, got {count}")
+        if count == 0:
+            return []
         target_languages = target_languages or ["hi", "bn", "ta", "te", "gu", "mr"]
         generated: list[SyntheticSample] = []
         attempts = 0
@@ -206,14 +213,21 @@ class SyntheticDataGenerator:
 
     @staticmethod
     def export_jsonl(samples: list[SyntheticSample], output_path: str | Path) -> int:
-        """Export samples to a JSONL file, returning the count of lines written."""
+        """Export samples to a JSONL file atomically, returning the count of lines written."""
         path = Path(output_path)
         path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = path.with_suffix(path.suffix + ".tmp")
         count = 0
-        with open(path, "w", encoding="utf-8") as f:
-            for s in samples:
-                f.write(json.dumps(s.to_dict(), ensure_ascii=False) + "\n")
-                count += 1
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                for s in samples:
+                    f.write(json.dumps(s.to_dict(), ensure_ascii=False) + "\n")
+                    count += 1
+            os.replace(tmp_path, path)
+        except Exception:
+            if tmp_path.exists():
+                tmp_path.unlink()
+            raise
         return count
 
     @staticmethod
@@ -278,7 +292,7 @@ class CrossLingualSynthesizer:
         glossary = self.DOMAIN_GLOSSARY.get(domain, self.DOMAIN_GLOSSARY["machine_learning"])
         hi_inst = en_instruction
         for en_term, hi_term in glossary.items():
-            hi_inst = re.sub(rf"\b{en_term}\b", hi_term, hi_inst, flags=re.IGNORECASE)
+            hi_inst = re.sub(rf"\b{re.escape(en_term)}\b", hi_term, hi_inst, flags=re.IGNORECASE)
         return en_instruction, hi_inst
 
 
@@ -288,6 +302,10 @@ class CrossLingualSynthesizer:
         samples_per_lang: int = 2,
     ) -> list[SyntheticSample]:
         """Balance generated dataset across languages with stratified extraction."""
+        if samples_per_lang < 0:
+            raise ValueError(f"samples_per_lang must be >= 0, got {samples_per_lang}")
+        if samples_per_lang == 0:
+            return []
         by_lang: dict[str, list[SyntheticSample]] = {}
         for s in samples:
             by_lang.setdefault(s.language, []).append(s)

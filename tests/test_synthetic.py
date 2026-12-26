@@ -142,3 +142,18 @@ def test_reasoning_response_newline_and_indic_dedup():
     b = SyntheticSample("कीमत की सीमा", "उत्तर", "hi", "seed")
     unique = SyntheticDataGenerator.deduplicate([a, b], threshold=0.8)
     assert len(unique) == 2
+
+
+def test_synthetic_whitespace_filter_and_bounds():
+    import pytest
+
+    gen = SyntheticDataGenerator(seed=42)
+    ok, reason = gen.filter_quality(" " * 25, " " * 30)
+    assert not ok
+    assert "short" in reason.lower()
+
+    assert gen.generate_batch(count=0) == []
+    with pytest.raises(ValueError, match="count"):
+        gen.generate_batch(count=-1)
+    with pytest.raises(ValueError, match="samples_per_lang"):
+        SyntheticDataGenerator.stratified_sample([], samples_per_lang=-1)
