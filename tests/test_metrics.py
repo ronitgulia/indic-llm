@@ -183,3 +183,24 @@ def test_prometheus_label_escaping_and_nan_guards():
     hist = Histogram("nan_hist", "Hist")
     with pytest.raises(ValueError):
         hist.observe(float("nan"))
+
+
+def test_health_readiness_checks_tokenizer_and_reports_device():
+    checker = HealthChecker()
+
+    class NoTokenizerEngine:
+        model = object()
+        tokenizer = None
+
+    ok, details = checker.check_readiness(NoTokenizerEngine(), "indic-1")
+    assert ok is False
+    assert "Tokenizer" in details["reason"]
+
+    class ReadyEngine:
+        model = object()
+        tokenizer = object()
+        device = "cpu"
+
+    ok2, details2 = checker.check_readiness(ReadyEngine(), "indic-1")
+    assert ok2 is True
+    assert details2["device"] == "cpu"

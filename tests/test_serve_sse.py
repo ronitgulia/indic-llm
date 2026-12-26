@@ -169,6 +169,26 @@ def test_serve_multiturn_query_routing_and_json_mode():
         invalid_handler.client_address = ("127.0.0.1", 12345)
         invalid_handler.do_POST()
         invalid_handler.send_response.assert_called_with(400)
+
+        # 8. Truncated POST body (fewer bytes than Content-Length) returns 400
+        trunc_handler = _make_server_handler("POST", "/v1/chat/completions")
+        trunc_handler.client_address = ("127.0.0.1", 12345)
+        trunc_handler.headers["Content-Length"] = "50"
+        trunc_handler.rfile = BytesIO(b"{}")
+        trunc_handler.do_POST()
+        trunc_handler.send_response.assert_called_with(400)
+        trunc_err = json.loads(trunc_handler.wfile.getvalue().decode("utf-8"))
+        assert "Incomplete" in trunc_err["error"]
+
+        # 9. Non-finite temperature returns 400
+        nan_handler = _make_server_handler(
+            "POST",
+            "/v1/chat/completions",
+            body={"messages": [{"role": "user", "content": "Hi"}], "temperature": float("inf")},
+        )
+        nan_handler.client_address = ("127.0.0.1", 12345)
+        nan_handler.do_POST()
+        nan_handler.send_response.assert_called_with(400)
     finally:
         serve.GLOBAL_ENGINE = orig_engine
         serve.GLOBAL_AUTH = orig_auth
