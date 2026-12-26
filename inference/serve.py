@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import os
 import signal
 import sys
@@ -248,8 +249,15 @@ class LLMRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
+        raw_bytes = self.rfile.read(content_length)
+        if len(raw_bytes) < content_length:
+            self._respond_json(
+                HTTPStatus.BAD_REQUEST, {"error": "Incomplete request body"}
+            )
+            return
+
         try:
-            body = self.rfile.read(content_length).decode("utf-8")
+            body = raw_bytes.decode("utf-8")
             payload = json.loads(body)
         except (UnicodeDecodeError, json.JSONDecodeError):
             self._respond_json(
@@ -279,12 +287,12 @@ class LLMRequestHandler(BaseHTTPRequestHandler):
 
         raw_temp = payload.get("temperature")
         temperature = 0.8 if raw_temp is None else float(raw_temp)
-        if temperature < 0.0:
-            raise ValueError("'temperature' must be >= 0.0")
+        if not math.isfinite(temperature) or temperature < 0.0:
+            raise ValueError("'temperature' must be finite and >= 0.0")
 
         raw_top_p = payload.get("top_p")
         top_p = 0.92 if raw_top_p is None else float(raw_top_p)
-        if not (0.0 < top_p <= 1.0):
+        if not math.isfinite(top_p) or not (0.0 < top_p <= 1.0):
             raise ValueError("'top_p' must be in (0.0, 1.0]")
 
         raw_top_k = payload.get("top_k")
@@ -294,8 +302,8 @@ class LLMRequestHandler(BaseHTTPRequestHandler):
 
         raw_rep = payload.get("repetition_penalty")
         repetition_penalty = 1.15 if raw_rep is None else float(raw_rep)
-        if repetition_penalty <= 0.0:
-            raise ValueError("'repetition_penalty' must be > 0.0")
+        if not math.isfinite(repetition_penalty) or repetition_penalty <= 0.0:
+            raise ValueError("'repetition_penalty' must be finite and > 0.0")
 
         raw_stop = payload.get("stop")
         if raw_stop is None:
@@ -353,8 +361,9 @@ class LLMRequestHandler(BaseHTTPRequestHandler):
         start_time = time.time()
         GLOBAL_METRICS.active_requests.inc(1.0, {"endpoint": "/v1/chat/completions"})
         try:
+            stream_completed = True
             if stream:
-                self._stream_chat_response(req_id, created, prompt, config)
+                stream_completed = self._stream_chat_response(req_id, created, prompt, config)
             else:
                 assert GLOBAL_ENGINE is not None
                 if GLOBAL_BATCH_QUEUE is not None:
@@ -398,7 +407,7 @@ class LLMRequestHandler(BaseHTTPRequestHandler):
             )
             GLOBAL_METRICS.requests_total.inc(
                 1.0,
-                {"endpoint": "/v1/chat/completions", "method": "POST", "status": "200"},
+                {"endpoint": "/v1/chat/completions", "method": "POST", "status": "200" if stream_completed else "499"},
             )
         except Exception as exc:
             log.exception("Unhandled error during chat completion %s", req_id)
@@ -417,7 +426,7 @@ class LLMRequestHandler(BaseHTTPRequestHandler):
 
     def _stream_chat_response(
         self, req_id: str, created: int, prompt: str, config: GenerationConfig
-    ) -> None:
+    ) -> bool:
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
@@ -471,8 +480,10 @@ class LLMRequestHandler(BaseHTTPRequestHandler):
             self.wfile.write(f"data: {json.dumps(final_chunk)}\n\n".encode("utf-8"))
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
+            return True
         except (BrokenPipeError, ConnectionResetError):
             log.warning("Client disconnected during SSE stream for request %s", req_id)
+            return False
 
     def _handle_text_completions(self, payload: Dict[str, Any]) -> None:
         prompt = payload.get("prompt", "")

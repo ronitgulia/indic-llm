@@ -65,6 +65,14 @@ class HealthChecker:
             details["reason"] = "Model weights are not mounted on engine"
             return False, details
 
+        if hasattr(engine, "tokenizer") and engine.tokenizer is None:
+            details["status"] = "not_ready"
+            details["reason"] = "Tokenizer is not mounted on engine"
+            return False, details
+
+        if hasattr(engine, "device") and engine.device is not None:
+            details["device"] = str(engine.device)
+
         # Inspect CUDA memory if GPU is active
         if torch.cuda.is_available():
             try:
